@@ -547,11 +547,24 @@ fn invoke_action(ui: &MainWindow, action: HotkeyAction, last_subtitle_index: &mu
             if ui.get_player_menu_open() {
                 ui.invoke_close_player_menus();
             } else {
-                ui.invoke_player_close();
+                // Esc must not unload playback / kill the torrent session.
+                // Match ordinary window minimize (pause-on-minimize still applies).
+                minimize_main_window(ui);
             }
         }
     }
     ui.invoke_player_activity();
+}
+
+fn minimize_main_window(ui: &MainWindow) {
+    if ui.window().is_fullscreen() || ui.get_is_fullscreen() {
+        crate::callbacks::set_app_fullscreen(ui, false);
+    }
+    // Prefer the OS minimize path so pause-on-minimize (Occluded) stays consistent.
+    let _ = ui.window().with_winit_window(|window| {
+        window.set_minimized(true);
+    });
+    ui.window().set_minimized(true);
 }
 
 fn adjust_subtitle_size(ui: &MainWindow, direction: i8) {
@@ -708,16 +721,6 @@ pub fn install_platform_shortcuts(ui: &MainWindow, media_session: Arc<MediaSessi
                 EventResult::Propagate
             }
             winit::event::WindowEvent::KeyboardInput { event, .. } => {
-                if !ui.get_country_confirmation_token().is_empty() {
-                    if event.state == winit::event::ElementState::Pressed
-                        && !event.repeat
-                        && normalized_key(&event.logical_key).as_deref() == Some("escape")
-                    {
-                        ui.invoke_country_confirmation_answer(ui.get_country_confirmation_token(), false);
-                        return EventResult::PreventDefault;
-                    }
-                    return EventResult::Propagate;
-                }
                 if handle_media_key(&ui, event) {
                     return EventResult::PreventDefault;
                 }
@@ -740,10 +743,12 @@ pub fn install_platform_shortcuts(ui: &MainWindow, media_session: Arc<MediaSessi
                         chord.key == "escape" && !chord.ctrl && !chord.alt && !chord.shift && !chord.meta
                     })
                 {
+                    // Loading screen used to hard-close the player on Esc; keep
+                    // the session and only minimize, same as after first frame.
                     if ui.get_player_menu_open() {
                         ui.invoke_close_player_menus();
                     } else {
-                        ui.invoke_player_close();
+                        minimize_main_window(&ui);
                     }
                     return EventResult::PreventDefault;
                 }
@@ -959,7 +964,7 @@ fn action_label(action: HotkeyAction) -> &'static str {
         HotkeyAction::NextEpisode => "Następny odcinek",
         HotkeyAction::TogglePictureInPicture => "Obraz w obrazie",
         HotkeyAction::CaptureFrame => "Zapisz klatkę",
-        HotkeyAction::CloseOverlayOrPlayer => "Zamknij nakładkę lub odtwarzacz",
+        HotkeyAction::CloseOverlayOrPlayer => "Zamknij nakładkę / minimalizuj okno",
     }
 }
 

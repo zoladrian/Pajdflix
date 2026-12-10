@@ -4,11 +4,16 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Mutex;
 
 pub const TRAFFIC_FILE: &str = "torrent-traffic.json";
+
+/// How often the ledger samples engine stats and may emit a warn.
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+/// Periodic confirmation that upload counters are still watched (even when 0).
+const STATUS_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -159,6 +164,20 @@ pub async fn run_sampler(
     download_engine: Arc<enginefs::EngineFS>,
 ) {
     let ledger = TorrentTrafficLedger::load(&config_dir).await;
+    tracing::info!(
+        upload_disabled = true,
+        seeding_enabled = false,
+        sample_interval_secs = SAMPLE_INTERVAL.as_secs(),
+        status_log_interval_secs = STATUS_LOG_INTERVAL.as_secs(),
+        "torrent upload monitor started; uploading disabled (no-seed policy)"
+    );
+
+    let mut last_status_log = Instant::now()
+        .checked_sub(STATUS_LOG_INTERVAL)
+        .unwrap_or_else(Instant::now);
+    let mut last_active = usize::MAX;
+    let mut last_warned_session_uploaded = 0u64;
+
     loop {
         let mut stats = engine.get_all_statistics().await;
         for (hash, value) in download_engine.get_all_statistics().await {
@@ -166,14 +185,52 @@ pub async fn run_sampler(
         }
         let seeding_policy_enabled = engine.seeding_enabled() || download_engine.seeding_enabled();
         let report = ledger.sample(&stats, seeding_policy_enabled).await;
-        if report.piece_payload_uploaded_bytes > 0 || report.upload_speed_bytes_per_sec > 0.0 {
+
+        let upload_speed = report.upload_speed_bytes_per_sec;
+        let session_uploaded = report.session_piece_payload_uploaded_bytes;
+        let policy_breach = seeding_policy_enabled
+            || report.incoming_listen
+            || !report.upload_disabled
+            || upload_speed > 0.0
+            || session_uploaded > last_warned_session_uploaded;
+
+        if policy_breach && (upload_speed > 0.0 || session_uploaded > last_warned_session_uploaded)
+        {
             tracing::warn!(
-                uploaded = report.piece_payload_uploaded_bytes,
-                upload_speed = report.upload_speed_bytes_per_sec,
-                "torrent piece payload left this process"
+                uploaded_bytes = report.piece_payload_uploaded_bytes,
+                session_uploaded_bytes = session_uploaded,
+                upload_rate_bps = upload_speed,
+                seeding_policy_enabled,
+                active_torrents = report.active_torrents,
+                "torrent piece payload left this process despite no-seed policy"
+            );
+            last_warned_session_uploaded = session_uploaded;
+        } else if seeding_policy_enabled || report.incoming_listen || !report.upload_disabled {
+            tracing::warn!(
+                seeding_policy_enabled,
+                incoming_listen = report.incoming_listen,
+                upload_disabled = report.upload_disabled,
+                "torrent upload policy flags are not download-only"
             );
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let active_changed = report.active_torrents != last_active;
+        let due_for_status = last_status_log.elapsed() >= STATUS_LOG_INTERVAL;
+        if active_changed || (due_for_status && report.active_torrents > 0) || due_for_status {
+            tracing::info!(
+                upload_disabled = report.upload_disabled,
+                seeding_policy_enabled,
+                active_torrents = report.active_torrents,
+                uploaded_bytes = report.piece_payload_uploaded_bytes,
+                session_uploaded_bytes = session_uploaded,
+                upload_rate_bps = upload_speed,
+                "torrent upload status (PIECE payload; expected 0 under no-seed)"
+            );
+            last_status_log = Instant::now();
+            last_active = report.active_torrents;
+        }
+
+        tokio::time::sleep(SAMPLE_INTERVAL).await;
     }
 }
 

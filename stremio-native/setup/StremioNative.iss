@@ -61,8 +61,8 @@ Name: "{autodesktop}\Pajdflix"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{a
 Name: "{userstartup}\Pajdflix"; Filename: "{app}\{#AppExeName}"; Parameters: "--start-hidden"; WorkingDir: "{app}"; Tasks: startup; AppUserModelID: "com.stremio.native"
 
 [Registry]
-; Maintenance is always installed independently of the optional GUI startup task.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "PajdflixCacheMaintenance"; ValueData: """{app}\{#AppExeName}"" --cache-maintenance"; Flags: uninsdeletevalue
+; Remove the old persistent cache helper when upgrading.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "PajdflixCacheMaintenance"; Flags: deletevalue dontcreatekey
 Root: HKCU; Subkey: "Software\Classes\stremio"; ValueType: string; ValueData: "URL:Stremio Protocol"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\stremio"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKCU; Subkey: "Software\Classes\stremio\DefaultIcon"; ValueType: string; ValueData: "{app}\{#AppExeName},0"
@@ -73,5 +73,4 @@ Root: HKCU; Subkey: "Software\Classes\magnet\DefaultIcon"; ValueType: string; Va
 Root: HKCU; Subkey: "Software\Classes\magnet\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: magnet
 
 [Run]
-Filename: "{app}\{#AppExeName}"; Parameters: "--cache-maintenance"; WorkingDir: "{app}"; Flags: nowait runhidden
 Filename: "{app}\{#AppExeName}"; Description: "Uruchom Pajdflix"; WorkingDir: "{app}"; Flags: nowait postinstall

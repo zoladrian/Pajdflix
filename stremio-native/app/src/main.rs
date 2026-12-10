@@ -60,6 +60,8 @@ mod media_session;
 pub mod metadata_enrichment;
 mod models;
 mod mpv_integration;
+mod next_episode;
+mod season_queue;
 pub mod network_tools;
 mod paths;
 mod performance;
@@ -75,10 +77,16 @@ pub mod secure_settings;
 mod shaders;
 mod shortcuts;
 mod subtitle_download;
+mod subdl;
+mod recovery_probe;
 mod subtitle_policy;
+mod process_net_monitor;
 mod torrent_traffic;
 mod vpn;
-mod country_confirmation;
+mod preferred_source;
+mod addon_policy;
+mod startup_diagnostics;
+mod startup_progress;
 mod watched_cache;
 mod children_audio;
 mod cache_maintenance;
@@ -87,6 +95,7 @@ mod taskbar_media;
 mod theme_studio;
 mod thumbnail_preview;
 mod tray;
+mod title_activity;
 mod window_events;
 mod window_hooks;
 mod window_style;
@@ -127,7 +136,7 @@ async fn run_application() -> anyhow::Result<()> {
 
     if std::env::args().any(|arg| arg == "--cache-maintenance") {
         let paths = paths::initialize()?;
-        return cache_maintenance::run(paths.streaming_server_cache(), paths.logs()).await;
+        return cache_maintenance::run_once(paths.streaming_server_cache(), paths.logs()).await;
     }
 
     let primary_instance = match single_instance::acquire(std::env::args_os()).await? {
@@ -138,10 +147,8 @@ async fn run_application() -> anyhow::Result<()> {
     // A forwarded process exits before touching the primary process's log.
     let app_paths = paths::initialize()?;
     let _guards = logger::init_logger(&profile, app_paths)?;
+    let _process_net_monitor = process_net_monitor::spawn();
     stream_server::cache_cleaner::startup_cleanup(app_paths.streaming_server_cache()).await;
-    if let Err(error) = cache_maintenance::install_autostart() {
-        tracing::warn!(%error, "cache_cleanup_autostart_failed");
-    }
     tracing::info!(version = env!("CARGO_PKG_VERSION"), build = env!("STREMIO_BUILD_VERSION"),
         data_root = %app_paths.root().display(), "Starting Pajdflix GUI client");
 
@@ -190,9 +197,7 @@ async fn run_app(
     let ui = MainWindow::new()?;
     let ui_watchdog = ui_watchdog::start();
     localized_titles::initialize(&ui);
-    ui.window().set_maximized(true);
-    ui.window().set_fullscreen(true);
-    ui.set_is_fullscreen(true);
+    callbacks::set_app_fullscreen(&ui, cfg!(target_os = "windows"));
     if let Err(error) = slint::select_bundled_translation(models::settings::DEFAULT_INTERFACE_LOCALE)
     {
         tracing::error!(%error, "failed to select the default Polish translation");
@@ -217,6 +222,19 @@ async fn run_app(
     ui.set_settings_tidb_show_credits(initial_config.tidb_show_credits);
     ui.set_settings_tidb_show_preview(initial_config.tidb_show_preview);
     ui.set_loading(true);
+    #[cfg(target_os = "windows")]
+    let brand_motion_enabled = {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut enabled = 1i32;
+        // Windows writes a BOOL to the provided output pointer.
+        unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut enabled as *mut i32).cast(), 0) };
+        enabled != 0
+    };
+    #[cfg(not(target_os = "windows"))]
+    let brand_motion_enabled = true;
+    ui.set_brand_motion_enabled(brand_motion_enabled);
     let os_media_session = Arc::new(media_session::MediaSession::for_window(&ui));
     shortcuts::install_platform_shortcuts(&ui, os_media_session.clone());
 
@@ -229,6 +247,7 @@ async fn run_app(
     );
     if !start_hidden {
         let _work = ui_watchdog::Work::begin(ui_watchdog::Phase::WindowShow);
+        ui.set_intro_active(brand_motion_enabled);
         ui.show()?;
     }
 
@@ -312,6 +331,7 @@ struct AppSession {
 
 impl AppSession {
     fn shutdown(mut self) -> anyhow::Result<()> {
+        tracing::info!("application session shutdown starting");
         self.updater.shutdown();
         // The event loop has ended, so changing the tray's visibility would
         // write to a finalized Slint property. Dropping it removes the native
@@ -323,6 +343,7 @@ impl AppSession {
             Some(playback) => playback.shutdown(),
             None => Ok(()),
         };
+        crate::watched_cache::flush();
         if let Err(error) = self.server_handle.shutdown() {
             tracing::warn!(%error, "stream-server was already stopped");
         }
@@ -340,6 +361,7 @@ impl AppSession {
                 db::close_and_checkpoint_db().await;
             });
         });
+        tracing::info!("application session shutdown finished");
         Ok(())
     }
 }
@@ -432,6 +454,9 @@ async fn finish_startup(
     ui.set_settings_thumbnail_previews(config.thumbnail_previews_enabled);
     ui.set_settings_children_recommendations(config.children_recommendations);
     ui.set_settings_preferred_polish_version(config.preferred_polish_version.clone().into());
+    ui.set_settings_playback_startup_mode(config.playback_startup_mode.label().into());
+    ui.set_settings_playback_source_preference(config.playback_source_preference.label().into());
+    crate::models::settings::publish_home_genres(&ui);
     ui.set_settings_tidb_api_key(if secure_settings::has_tidb_api_key() {
         "••••••••••••".into()
     } else {
@@ -752,6 +777,13 @@ async fn finish_startup(
         navigation.clone(),
         download_manager.clone(),
     );
+    title_activity::setup(
+        &ui,
+        runtime.clone(),
+        navigation.clone(),
+        &active_profile_id,
+        tray.as_ref().map(tray::Tray::view),
+    );
     downloads::setup_ui_callbacks(
         &ui,
         download_manager.clone(),
@@ -924,9 +956,19 @@ fn setup_live_profile_switch(
                         .unwrap_or_else(|| "Napisy".to_owned());
                     let children = profiles::setting(&target_id, "children_recommendations").await
                         .ok().flatten().as_deref() == Some("true");
+                    let home_genres = profiles::setting(&target_id, "home_movie_genres").await
+                        .ok().flatten()
+                        .map(|value| crate::home_catalogs::parse_genre_setting(&value))
+                        .unwrap_or_default();
+                    let home_series = profiles::setting(&target_id, "home_series_genres").await
+                        .ok().flatten()
+                        .map(|value| crate::home_catalogs::parse_series_genre_setting(&value))
+                        .unwrap_or_default();
                     let mut config = config::load_config();
                     config.preferred_polish_version = preference.clone();
                     config.children_recommendations = children;
+                    config.home_movie_genres = home_genres;
+                    config.home_series_genres = home_series;
                     config::save_config(&config);
                     let weak = ui_weak.clone();
                     let runtime_for_ui = runtime.clone();
@@ -940,9 +982,12 @@ fn setup_live_profile_switch(
                             playback_selections.clear();
                             ui.set_settings_preferred_polish_version(preference.clone().into());
                             ui.set_settings_children_recommendations(children);
+                            crate::models::settings::publish_home_genres(&ui);
+                            crate::models::board::clear_sync_state();
                             ui.set_detail_can_watch(false);
                             ui.set_detail_stream_versions(Default::default());
                             ui.set_detail_stream_qualities(Default::default());
+                            ui.set_detail_quality_range_active(false);
                             metadata_enrichment::clear();
                             ui.set_stream_links(Default::default());
                             ui.set_detail_stream_providers(slint::ModelRc::new(
@@ -951,6 +996,8 @@ fn setup_live_profile_switch(
                             ui.set_show_profile_picker(false);
                             ui.set_profile_picker_error("".into());
                             ui.set_show_details(false);
+                            ui.set_title_activity_profile(target_id_for_ui.as_str().into());
+                            ui.invoke_title_activity_profile_changed(target_id_for_ui.as_str().into());
                             ui.set_show_player(false);
                             ui.set_search_query("".into());
                             ui.set_detail_enrichment_id("".into());

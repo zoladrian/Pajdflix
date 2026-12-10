@@ -26,11 +26,12 @@ component SocialShareButton inherits ButtonSurface {
 export component SharePrompt inherits Rectangle {
     in property <length> unit: Theme.root-font-size;
     in property <string> url: "";
+    in property <string> feedback: "";
     callback share-requested(string, string);
     callback copy-requested(string);
 
     width: 30 * root.unit;
-    height: 8.5 * root.unit;
+    height: (root.feedback == "" ? 8.5 : 10.5) * root.unit;
     background: transparent;
 
     HorizontalLayout {
@@ -133,5 +134,14 @@ export component SharePrompt inherits Rectangle {
                 }
             }
         }
+    }
+
+    if (root.feedback != "") : Text {
+        y: 8.75 * root.unit;
+        width: parent.width;
+        height: 1.5 * root.unit;
+        text: root.feedback;
+        color: Theme.text-secondary;
+        vertical-alignment: center;
     }
 }

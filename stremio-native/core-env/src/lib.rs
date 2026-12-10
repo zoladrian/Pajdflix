@@ -10,7 +10,9 @@ use std::sync::{
     mpsc::{Receiver, SyncSender, TrySendError},
 };
 use tokio::runtime::Handle;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{
+    MappedMutexGuard as AsyncMappedMutexGuard, Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard,
+};
 
 use stremio_core::{
     constants::PROFILE_STORAGE_KEY,
@@ -261,9 +263,7 @@ impl DesktopEnv {
 }
 
 static DB: OnceLock<RwLock<Option<turso::Database>>> = OnceLock::new();
-static DB_CONNECTION: LazyLock<RwLock<Option<turso::Connection>>> =
-    LazyLock::new(|| RwLock::new(None));
-static DB_CONNECTION_INIT: AsyncMutex<()> = AsyncMutex::const_new(());
+static DB_CONNECTION: AsyncMutex<Option<turso::Connection>> = AsyncMutex::const_new(None);
 static CREDENTIAL_STORE: OnceLock<Arc<dyn credential_store::CredentialStore>> = OnceLock::new();
 static ACTIVE_PROFILE_ID: LazyLock<RwLock<String>> =
     LazyLock::new(|| RwLock::new("default".to_owned()));
@@ -479,42 +479,38 @@ impl std::fmt::Display for DatabaseAlreadyInstalled {
 
 impl std::error::Error for DatabaseAlreadyInstalled {}
 
-/// Shares the application's Turso database and its internal connection pool
-/// with the Stremio core storage environment.
+/// Shares the application's Turso database with the Stremio core storage environment.
 pub fn install_database(database: turso::Database) -> Result<(), DatabaseAlreadyInstalled> {
     DB.set(RwLock::new(Some(database)))
         .map_err(|_| DatabaseAlreadyInstalled)
 }
 
-pub(crate) async fn get_db_conn() -> Result<turso::Connection, EnvError> {
-    if let Some(conn) = read_database_slot(&DB_CONNECTION) {
-        return Ok(conn);
-    }
-
-    let _initializing = DB_CONNECTION_INIT.lock().await;
-    if let Some(conn) = read_database_slot(&DB_CONNECTION) {
-        return Ok(conn);
-    }
-
-    let db = DB.get().and_then(read_database_slot).ok_or_else(|| {
-        EnvError::Other(
-            "application database must be installed before core storage is used".to_owned(),
+pub(crate) async fn get_db_conn()
+    -> Result<AsyncMappedMutexGuard<'static, turso::Connection>, EnvError>
+{
+    // Turso connection clones share transaction state. Keep exclusive access
+    // until the operation and any result rows or transaction have been dropped.
+    let mut slot = DB_CONNECTION.lock().await;
+    if slot.is_none() {
+        let db = DB.get().and_then(read_database_slot).ok_or_else(|| {
+            EnvError::Other(
+                "application database must be installed before core storage is used".to_owned(),
+            )
+        })?;
+        let conn = db.connect().map_err(|e| EnvError::Other(e.to_string()))?;
+        conn.execute_batch(
+            "PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -10000;
+             PRAGMA busy_timeout = 1000;",
         )
-    })?;
-    let conn = db.connect().map_err(|e| EnvError::Other(e.to_string()))?;
-    conn.execute_batch(
-        "PRAGMA synchronous = NORMAL;
-         PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -10000;
-         PRAGMA busy_timeout = 1000;",
-    )
-    .await
-    .map_err(|e| EnvError::Other(e.to_string()))?;
-    *DB_CONNECTION
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(conn.clone());
-
-    Ok(conn)
+        .await
+        .map_err(|e| EnvError::Other(e.to_string()))?;
+        *slot = Some(conn);
+    }
+    Ok(AsyncMutexGuard::map(slot, |slot| {
+        slot.as_mut().expect("core database connection was just initialized")
+    }))
 }
 
 fn read_database_slot<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
@@ -525,11 +521,8 @@ fn read_database_slot<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
 
 /// Prevents new core-storage database work and releases its retained handles.
 pub async fn shutdown_database() {
-    let _initializing = DB_CONNECTION_INIT.lock().await;
-    DB_CONNECTION
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
+    let mut connection = DB_CONNECTION.lock().await;
+    connection.take();
     if let Some(database) = DB.get() {
         database
             .write()
@@ -694,11 +687,35 @@ impl Env for DesktopEnv {
 
 #[cfg(test)]
 mod tests {
-    use super::{SequentialFuture, run_sequential, sanitized_url_for_log, submit_sequential};
+    use super::{
+        SequentialFuture, get_db_conn, install_database, run_sequential, sanitized_url_for_log,
+        shutdown_database, submit_sequential,
+    };
     use std::{
         sync::{Arc, Mutex, mpsc},
         time::Duration,
     };
+
+    #[tokio::test]
+    async fn database_writer_waits_for_active_query() {
+        let database = turso::Builder::new_local(":memory:").build().await.unwrap();
+        install_database(database).unwrap();
+        let reader = get_db_conn().await.unwrap();
+        reader.execute_batch("CREATE TABLE sample (value INTEGER); INSERT INTO sample VALUES (1), (2);")
+            .await.unwrap();
+        let mut rows = reader.query("SELECT value FROM sample", ()).await.unwrap();
+        assert!(rows.next().await.unwrap().is_some());
+
+        let writer = get_db_conn();
+        tokio::pin!(writer);
+        assert!(futures::poll!(&mut writer).is_pending());
+        drop(rows);
+        drop(reader);
+        let writer = writer.await.unwrap();
+        assert_eq!(writer.execute("UPDATE sample SET value = 3 WHERE value = 2", ()).await.unwrap(), 1);
+        drop(writer);
+        shutdown_database().await;
+    }
 
     #[tokio::test]
     async fn sequential_executor_awaits_each_effect_in_submission_order() {

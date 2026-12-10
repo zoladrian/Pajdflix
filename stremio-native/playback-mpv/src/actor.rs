@@ -229,6 +229,10 @@ fn finite_clamp(value: f32, fallback: f32, minimum: f32, maximum: f32) -> f32 {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlaybackState {
+    pub load_token: u64,
+    expected_playlist_entry: Option<i64>,
+    playlist_entry_id: Option<i64>,
+    startup_seek: Option<StartupSeek>,
     pub loading: bool,
     pub loaded: bool,
     pub paused: bool,
@@ -260,6 +264,7 @@ pub struct PlaybackState {
     pub file_size: Option<u64>,
     pub file_format: Option<String>,
     pub video_format: Option<String>,
+    pub video_height: Option<u32>,
     pub audio_format: Option<String>,
     pub hardware_decoder: Option<String>,
 }
@@ -267,6 +272,10 @@ pub struct PlaybackState {
 impl Default for PlaybackState {
     fn default() -> Self {
         Self {
+            load_token: 0,
+            expected_playlist_entry: None,
+            playlist_entry_id: None,
+            startup_seek: None,
             loading: false,
             loaded: false,
             paused: true,
@@ -298,9 +307,23 @@ impl Default for PlaybackState {
             file_size: None,
             file_format: None,
             video_format: None,
+            video_height: None,
             audio_format: None,
             hardware_decoder: None,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StartupSeek {
+    Queued(f64),
+    Seeking { requested: f64, target: f64 },
+    Finished(f64),
+}
+
+impl PlaybackState {
+    pub fn startup_seek_finished(&self, requested: f64) -> bool {
+        matches!(self.startup_seek, Some(StartupSeek::Finished(value)) if value == requested)
     }
 }
 
@@ -317,8 +340,9 @@ pub enum EndReason {
 #[derive(Clone, Debug)]
 pub enum PlaybackEvent {
     State(Arc<PlaybackState>),
-    FileLoaded,
+    FileLoaded { load_token: u64, duration_seconds: Option<f64> },
     Ended {
+        load_token: u64,
         reason: EndReason,
         error: Option<String>,
     },
@@ -352,7 +376,7 @@ pub enum PlaybackEvent {
         message: String,
     },
     Warning(String),
-    Error(String),
+    Error { load_token: u64, message: String },
     Shutdown,
 }
 
@@ -361,11 +385,14 @@ pub enum PlaybackCommand {
     Load {
         url: String,
         start_at: Option<f64>,
+        load_token: u64,
+        wait_without_limit: bool,
     },
     Stop,
     SetPaused(bool),
     TogglePaused,
     SeekAbsolute(f64),
+    SeekWhenLoaded { seconds: f64, load_token: u64 },
     SeekRelative(f64),
     SetVolume(f64),
     SetMuted(bool),
@@ -380,6 +407,8 @@ pub enum PlaybackCommand {
         url: String,
         title: Option<String>,
         language: Option<String>,
+        /// `true` → mpv `select` (force active); `false` → `cached` (menu only).
+        select: bool,
     },
     SetSubtitleDelay(i64),
     SetSubtitleScale(f64),
@@ -439,16 +468,34 @@ fn needs_ytdl(url: &str) -> bool {
     HOSTS.iter().any(|host| trimmed.starts_with(host))
 }
 
-/// Per-file `loadfile` options, or [`None`] when the defaults already suffice.
-fn load_file_options(url: &str, start_at: Option<f64>) -> Option<String> {
-    let mut options = Vec::new();
+/// Start the new file without inheriting MPV's pause or subtitle selections.
+fn load_file_options(url: &str, start_at: Option<f64>, wait_without_limit: bool) -> String {
+    let mut options = vec!["pause=no".to_owned(), "sid=no".to_owned(), "secondary-sid=no".to_owned()];
+    let http_stream = url.starts_with("http://") || url.starts_with("https://");
     if needs_ytdl(url) {
         options.push("cache=yes".to_owned());
+    } else if http_stream {
+        // Retain already-read packets for short seeks without enabling network read-ahead.
+        options.extend([
+            "demuxer-seekable-cache=yes",
+            "demuxer-max-back-bytes=64MiB",
+            "demuxer-donate-buffer=no",
+            "cache-on-disk=no",
+        ].map(str::to_owned));
+        if url.split_once('?').is_some_and(|(_, query)| {
+            query.split('&').any(|pair| pair.starts_with("_playback_trace="))
+        }) {
+            // The current torrent needs enough read-ahead for next-episode prefetch.
+            options.extend(["cache=yes", "cache-secs=24", "demuxer-max-bytes=128MiB"].map(str::to_owned));
+        }
+    }
+    if wait_without_limit && http_stream {
+        options.push("network-timeout=0".to_owned());
     }
     if let Some(start_at) = start_at.filter(|time| time.is_finite() && *time > 0.0) {
         options.push(format!("start={start_at:.3}"));
     }
-    (!options.is_empty()).then(|| options.join(","))
+    options.join(",")
 }
 
 /// Formats an explicit extractor path as an MPV `script-opts` entry.
@@ -539,11 +586,14 @@ impl PlaybackRuntime {
         client.set_option("vd-lavc-threads", "0")?;
         client.set_option("ad-lavc-threads", "0")?;
         client.set_option("audio-fallback-to-null", "yes")?;
+        // Both player sliders and SetVolume expose amplification up to 200%.
+        client.set_option("volume-max", "200")?;
         client.set_option("audio-client-name", "Stremio")?;
         client.set_option("title", "Stremio")?;
-        // Files that are valid UTF-8 are still read as UTF-8; only legacy
-        // local subtitle files fall back to the Polish Windows code page.
-        client.set_option("sub-codepage", "cp1250")?;
+        // Addon/local tracks are rewritten to UTF-8 with BOM before `sub-add`.
+        // Forcing `cp1250` made mpv re-decode those UTF-8 bytes when UTF-8
+        // probing failed on a chunk boundary, producing Ä…/Ĺ‚ mojibake for ą/ł.
+        client.set_option("sub-codepage", "utf8")?;
         // Slint supplies a desktop WGL/OpenGL context on Windows. Direct
         // D3D11 hardware surfaces require ANGLE in libmpv, so use copy-safe
         // decoding and keep decoder-to-texture direct rendering disabled.
@@ -1187,6 +1237,7 @@ fn observe_properties(client: &MpvClient) -> Result<(), MpvError> {
         (21, "chapter-list", FORMAT_NODE),
         (22, "video-params/primaries", FORMAT_STRING),
         (23, "video-params/gamma", FORMAT_STRING),
+        (24, "video-params/h", FORMAT_INT64),
     ];
     for (id, name, format) in properties {
         client.observe(id, name, format)?;
@@ -1209,6 +1260,10 @@ fn actor_loop(
         loop {
             match receiver.try_recv() {
                 Ok(command) => {
+                    if matches!(&command, PlaybackCommand::Load { .. }) {
+                        drain_events(&client, &mut state, &sink, &mut running, &spatial_audio);
+                        if !running { break; }
+                    }
                     running =
                         handle_command(&client, command, &mut state, &sink, &mut spatial_audio);
                     if !running {
@@ -1285,15 +1340,27 @@ fn handle_command(
     spatial_audio: &mut SpatialAudioRuntime,
 ) -> bool {
     let fatal_error = matches!(&command, PlaybackCommand::Load { .. });
+    let command_timer = match &command {
+        PlaybackCommand::Load { .. } => Some(("load", std::time::Instant::now())),
+        PlaybackCommand::Stop => Some(("stop", std::time::Instant::now())),
+        _ => None,
+    };
     let result = match command {
-        PlaybackCommand::Load { url, start_at } => {
+        PlaybackCommand::Load { url, start_at, load_token, wait_without_limit } => {
             let hdr_mode = state.hdr_mode;
             let hdr_passthrough_available = state.hdr_passthrough_available;
             let spatial_audio_requested = state.spatial_audio_requested;
             let spatial_audio_applied = state.spatial_audio_applied;
+            // Keep the user's volume/mute across replace — resetting only the
+            // Rust mirror left mpv muted while the UI showed unmuted.
+            let volume = state.volume;
+            let muted = state.muted;
             *state = PlaybackState {
+                load_token,
                 loading: true,
                 paused: false,
+                volume,
+                muted,
                 hdr_mode,
                 hdr_passthrough_available,
                 spatial_audio_requested,
@@ -1301,12 +1368,21 @@ fn handle_command(
                 ..PlaybackState::default()
             };
             sink(PlaybackEvent::State(Arc::new(state.clone())));
-            let file_options = load_file_options(&url, start_at);
+            let file_options = load_file_options(&url, start_at, wait_without_limit);
             set_optional_double(client, "ab-loop-a", None)
                 .and_then(|()| set_optional_double(client, "ab-loop-b", None))
-                .and_then(|()| match file_options {
-                    Some(options) => client.command(&["loadfile", &url, "replace", "-1", &options]),
-                    None => client.command(&["loadfile", &url, "replace"]),
+                // loadfile keeps prior sub-delay/audio-delay; zero them so a
+                // previous manual sync offset cannot shift the next rip's cues.
+                .and_then(|()| client.set_double("sub-delay", 0.0))
+                .and_then(|()| client.set_double("audio-delay", 0.0))
+                // Drop the previous file's aid before replace so a missing PL
+                // track id cannot leave the new rip silent until track-list arrives.
+                .and_then(|()| client.set_string("aid", "auto"))
+                .and_then(|()| client.set_double("volume", volume.clamp(0.0, 2.0) * 100.0))
+                .and_then(|()| client.set_flag("mute", muted))
+                .and_then(|()| client.command(&["loadfile", &url, "replace", "-1", &file_options]))
+                .map(|()| {
+                    state.expected_playlist_entry = client.get_i64("playlist/0/id").ok();
                 })
         }
         PlaybackCommand::Stop => {
@@ -1317,6 +1393,17 @@ fn handle_command(
         PlaybackCommand::TogglePaused => client.command(&["cycle", "pause"]),
         PlaybackCommand::SeekAbsolute(time) => {
             client.command(&["seek", &time.max(0.0).to_string(), "absolute+exact"])
+        }
+        PlaybackCommand::SeekWhenLoaded { seconds, load_token } => {
+            if load_token == state.load_token && seconds.is_finite() && seconds >= 0.0 {
+                if state.loaded {
+                    seek_before_first_frame(client, state, sink, seconds);
+                    sink(PlaybackEvent::State(Arc::new(state.clone())));
+                } else if state.loading {
+                    state.startup_seek = Some(StartupSeek::Queued(seconds));
+                }
+            }
+            Ok(())
         }
         PlaybackCommand::SeekRelative(seconds) => {
             client.command(&["seek", &seconds.to_string(), "relative+exact"])
@@ -1366,12 +1453,24 @@ fn handle_command(
             url,
             title,
             language,
+            select,
         } => {
             let title = title.unwrap_or_default();
             let language = language.unwrap_or_default();
+            // mpv's `cached` flag also selects the track. Background additions
+            // use `auto` so language preference and manual selection stay in effect.
+            let flags = if select { "select" } else { "auto" };
+            let is_local_file = url.starts_with("file:");
+            tracing::info!(
+                subtitle_url_scheme = if is_local_file { "file" } else { "other" },
+                language = %language,
+                local_file = is_local_file,
+                flags,
+                "mpv sub-add: applying local subtitle track (no upload of subtitle bytes)"
+            );
             client.command_async(
                 ADD_SUBTITLE_COMMAND_REPLY_ID,
-                &["sub-add", &url, "auto", &title, &language],
+                &["sub-add", &url, flags, &title, &language],
             )
         }
         PlaybackCommand::SetSubtitleDelay(milliseconds) => {
@@ -1513,9 +1612,14 @@ fn handle_command(
         }
         PlaybackCommand::Shutdown => return false,
     };
+    if let Some((command, started)) = command_timer
+        && started.elapsed() >= Duration::from_millis(250)
+    {
+        tracing::warn!(command, elapsed_ms = started.elapsed().as_millis(), "mpv_command_slow");
+    }
     if let Err(error) = result {
         sink(if fatal_error {
-            PlaybackEvent::Error(error.to_string())
+            PlaybackEvent::Error { load_token: state.load_token, message: error.to_string() }
         } else {
             PlaybackEvent::Warning(error.to_string())
         });
@@ -1579,6 +1683,28 @@ fn hdr_properties(mode: HdrMode) -> (bool, &'static str, bool) {
     }
 }
 
+fn seek_before_first_frame(
+    client: &MpvClient,
+    state: &mut PlaybackState,
+    sink: &Arc<dyn Fn(PlaybackEvent) + Send + Sync>,
+    requested: f64,
+) {
+    let target = client.get_double("duration").ok()
+        .filter(|duration| duration.is_finite() && *duration > 0.0)
+        .map_or(requested, |duration| requested.min((duration - 1.0).max(0.0)));
+    if client.get_double("time-pos").is_ok_and(|time| (time - target).abs() < 0.1) {
+        state.startup_seek = Some(StartupSeek::Finished(requested));
+        return;
+    }
+    match client.command(&["seek", &target.to_string(), "absolute+exact"]) {
+        Ok(()) => state.startup_seek = Some(StartupSeek::Seeking { requested, target }),
+        Err(error) => {
+            state.startup_seek = Some(StartupSeek::Finished(requested));
+            sink(PlaybackEvent::Warning(format!("Could not seek to the requested startup position: {error}")));
+        }
+    }
+}
+
 fn drain_events(
     client: &MpvClient,
     state: &mut PlaybackState,
@@ -1601,22 +1727,42 @@ fn drain_events(
             }
             EVENT_COMMAND_REPLY => {}
             EVENT_START_FILE => {
+                if event.data.is_null() { continue; }
+                // mpv_event_start_file contains the playlist entry ID.
+                let entry = unsafe { *event.data.cast::<i64>() };
+                if state.expected_playlist_entry.is_some_and(|expected| expected != entry) {
+                    continue;
+                }
+                state.expected_playlist_entry = None;
+                state.playlist_entry_id = Some(entry);
                 state.loading = true;
                 state.loaded = false;
                 state.cache_buffering_percent = 0.0;
                 sink(PlaybackEvent::State(Arc::new(state.clone())));
             }
-            EVENT_FILE_LOADED => {
+            EVENT_FILE_LOADED if state.playlist_entry_id.is_some() => {
                 state.loading = false;
                 state.loaded = true;
                 if state.spatial_audio_applied == SpatialAudioMode::OmniphonySpatial {
                     spatial_audio.send_live_controls();
                 }
-                sink(PlaybackEvent::FileLoaded);
+                let duration_seconds = client.get_double("duration").ok()
+                    .filter(|duration| duration.is_finite() && *duration > 0.0);
+                if let Some(StartupSeek::Queued(seconds)) = state.startup_seek {
+                    seek_before_first_frame(client, state, sink, seconds);
+                }
+                sink(PlaybackEvent::FileLoaded { load_token: state.load_token, duration_seconds });
                 sink(PlaybackEvent::State(Arc::new(state.clone())));
             }
             EVENT_PLAYBACK_RESTART => {
                 state.buffering = false;
+                if let Some(StartupSeek::Seeking { requested, target }) = state.startup_seek
+                    && let Ok(time) = client.get_double("time-pos")
+                    && (time - target).abs() < 2.0
+                {
+                    state.time = time;
+                    state.startup_seek = Some(StartupSeek::Finished(requested));
+                }
                 sink(PlaybackEvent::State(Arc::new(state.clone())));
             }
             EVENT_PROPERTY_CHANGE => {
@@ -1676,6 +1822,13 @@ fn handle_end_file(
     }
     // SAFETY: EVENT_END_FILE data is mpv_event_end_file for this event lifetime.
     let data = unsafe { &*(event.data as *const MpvEventEndFile) };
+    if state.playlist_entry_id != Some(data.playlist_entry_id) {
+        return;
+    }
+    state.playlist_entry_id = None;
+    if data.reason == END_FILE_REDIRECT && data.playlist_insert_num_entries > 0 {
+        state.expected_playlist_entry = Some(data.playlist_insert_id);
+    }
     let reason = match data.reason {
         END_FILE_EOF => EndReason::Eof,
         END_FILE_STOP => EndReason::Stopped,
@@ -1689,7 +1842,7 @@ fn handle_end_file(
     state.loading = false;
     state.loaded = false;
     sink(PlaybackEvent::State(Arc::new(state.clone())));
-    sink(PlaybackEvent::Ended { reason, error });
+    sink(PlaybackEvent::Ended { load_token: state.load_token, reason, error });
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1705,11 +1858,14 @@ fn update_property(event: &MpvEvent, state: &mut PlaybackState) -> PropertyUpdat
     }
     // SAFETY: PROPERTY_CHANGE data has this layout for the event lifetime.
     let property = unsafe { &*(event.data as *const MpvEventProperty) };
-    if property.name.is_null() || property.format == FORMAT_NONE {
+    if property.name.is_null() {
         return PropertyUpdate::StateOnly;
     }
     // SAFETY: MPV property names are null-terminated strings.
     let name = unsafe { CStr::from_ptr(property.name) }.to_string_lossy();
+    if property.format == FORMAT_NONE && name != "video-params/h" {
+        return PropertyUpdate::StateOnly;
+    }
     match name.as_ref() {
         "pause" => state.paused = property_flag(property).unwrap_or(state.paused),
         "time-pos" => state.time = property_double(property).unwrap_or(state.time).max(0.0),
@@ -1744,6 +1900,11 @@ fn update_property(event: &MpvEvent, state: &mut PlaybackState) -> PropertyUpdat
         }
         "file-format" => state.file_format = property_string(property),
         "video-format" => state.video_format = property_string(property),
+        "video-params/h" => {
+            state.video_height = property_int64(property)
+                .and_then(|height| u32::try_from(height).ok())
+                .filter(|height| *height > 0);
+        }
         "audio-codec-name" => state.audio_format = property_string(property),
         "hwdec-current" => state.hardware_decoder = property_string(property),
         "cache-buffering-state" => {
@@ -1852,7 +2013,37 @@ fn property_node(property: &MpvEventProperty) -> Option<&MpvNode> {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-    use super::{PlaybackRuntime, PlayerConfig, hardware_decoding_option};
+    use super::{PlaybackRuntime, PlayerConfig, hardware_decoding_option, load_file_options};
+
+    #[test]
+    fn pinned_http_load_overrides_mpv_network_timeout_for_that_file() {
+        let url = "http://127.0.0.1:11470/example";
+        let pinned = load_file_options(url, Some(13.0), true);
+        assert!(pinned.contains("network-timeout=0"));
+        assert!(pinned.contains("start=13.000"));
+        assert!(!load_file_options(url, None, false).contains("network-timeout"));
+    }
+
+    #[test]
+    fn replacement_file_starts_unpaused() {
+        let options = load_file_options("http://127.0.0.1:11470/replacement", None, false);
+        assert!(options.split(',').any(|option| option == "pause=no"));
+    }
+
+    #[test]
+    fn streamed_video_keeps_a_bounded_in_memory_back_buffer() {
+        let options = load_file_options("http://127.0.0.1:11470/replacement", None, false);
+        assert!(options.split(',').any(|option| option == "demuxer-seekable-cache=yes"));
+        assert!(options.split(',').any(|option| option == "demuxer-max-back-bytes=64MiB"));
+        assert!(options.split(',').any(|option| option == "demuxer-donate-buffer=no"));
+        assert!(options.split(',').any(|option| option == "cache-on-disk=no"));
+        assert!(!options.split(',').any(|option| option == "cache=yes"));
+        let torrent = load_file_options("http://127.0.0.1:11470/hash/0?_playback_trace=1", None, false);
+        assert!(torrent.split(',').any(|option| option == "cache=yes"));
+        assert!(torrent.split(',').any(|option| option == "cache-secs=24"));
+        assert!(!load_file_options("file:///C:/test.mp4", None, false).contains("demuxer-max-back-bytes"));
+        assert!(load_file_options("https://www.youtube.com/watch?v=test", None, false).contains("cache=yes"));
+    }
 
     #[test]
     fn hardware_decoding_should_use_copy_safe_windows_backends() {

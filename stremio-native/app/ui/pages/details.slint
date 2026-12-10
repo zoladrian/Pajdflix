@@ -10,6 +10,7 @@ import { ToggleSwitch } from "../components/toggle.slint";
 import { ModalDialog, ContextMenuSurface, ContextMenuOption } from "../components/overlays.slint";
 import { NumberInput } from "../components/number_input.slint";
 import { SharePrompt } from "../components/share_prompt.slint";
+import { QualityRangeSlider } from "../components/quality_range.slint";
 
 export struct StreamLink {
     id: string,
@@ -24,6 +25,7 @@ export struct StreamLink {
     score-summary: string,
     filtered: bool,
     quality-tab: string,
+    quality-in-range: bool,
 }
 
 export struct EpisodeItem {
@@ -71,13 +73,19 @@ export component DetailsPage inherits Rectangle {
     in-out property <string> active-stream-provider: "All";
     in-out property <string> ranking-mode: "Smart";
     in-out property <string> active-stream-quality: "";
+    in property <bool> quality-range-active;
+    in property <int> quality-range-minimum;
+    in property <int> quality-range-maximum;
+    in property <[string]> quality-range-levels;
     in property <[string]> stream-qualities: [];
     in property <[string]> stream-versions: [];
     in property <string> active-stream-version: "";
     in property <bool> can-watch: false;
     callback stream-version-changed(string);
     callback stream-quality-changed(string);
+    callback quality-range-changed(int, int);
     callback stream-provider-changed();
+    callback test-stream(string, bool);
     private property <bool> version-menu-open: false;
     in-out property <bool> show-filtered: false;
     in-out property <bool> advanced-sources-open: false;
@@ -93,11 +101,16 @@ export component DetailsPage inherits Rectangle {
     in property <[int]> available-seasons: [];
     in-out property <int> active-season: 1;
     in-out property <bool> season-menu-open: false;
-    in-out property <bool> notifications-enabled: true;
+    in property <bool> activity-ready: false;
+    in property <string> activity-error: "";
+    in-out property <bool> following: false;
+    in property <int> reaction: 0;
     in property <[string]> episode-names: [];
     in-out property <int> active-episode-idx: 0;
     in property <[EpisodeItem]> episodes: [];
     in-out property <bool> in-stream-view: false;
+    in property <bool> preview-in-stream-view: false;
+    private property <bool> showing-streams: root.preview-in-stream-view || root.in-stream-view;
     in-out property <string> episode-search-query: "";
     in property <string> username: "";
     in property <image> avatar-image;
@@ -107,7 +120,8 @@ export component DetailsPage inherits Rectangle {
     callback toggle-fullscreen;
     callback season-changed(int);
     callback season-step(int);
-    callback notifications-changed(bool);
+    callback follow-requested(bool);
+    callback reaction-requested(int);
     callback episode-changed(int, string);
     callback toggle-episode-watched(string);
     callback episode-search-changed(string);
@@ -117,12 +131,17 @@ export component DetailsPage inherits Rectangle {
     callback toggle-season-watched(int);
     callback manual-episode-selected(int, int);
     callback open-addons;
-    callback share-copy(string);
+    callback share-copy(string) -> bool;
     callback share-social(string, string);
     callback ranking-mode-changed(string);
     callback show-filtered-changed(bool);
     in property <string> share-url: "";
     in-out property <bool> share-modal-open: false;
+    private property <string> share-feedback: "";
+    changed share-url => {
+        root.share-modal-open = false;
+        root.share-feedback = "";
+    }
     private property <bool> stream-context-open: false;
     private property <length> stream-context-x: 0px;
     private property <length> stream-context-y: 0px;
@@ -137,6 +156,7 @@ export component DetailsPage inherits Rectangle {
     in property <IconData> icon-eye-off;
     in property <IconData> icon-clapperboard;
     callback play-stream(string);
+    callback play-stream-without-limit(string);
     callback play-best-stream();
     callback close;
 
@@ -250,16 +270,36 @@ export component DetailsPage inherits Rectangle {
             cast: root.cast;
             directors: root.directors;
             show-trailer: root.has-trailer && root.trailer-selection-id != "";
-            show-library-actions: true;
+            show-library-actions: root.share-url != "";
             in-library: root.is-in-library;
             watched: root.is-watched;
             show-ratings: true;
-            show-share: true;
+            ratings-enabled: root.activity-ready;
+            reaction: root.reaction;
+            follow-series: root.is-series;
+            following: root.following;
+            show-share: root.share-url != "";
             trailer-requested => { root.play-trailer(root.trailer-selection-id); }
             library-requested(_in-library) => { root.toggle-library(); }
             watched-requested(_watched) => { root.toggle-watched(); }
-            share-requested => { root.share-modal-open = true; }
+            follow-requested(follow) => { root.follow-requested(follow); }
+            reaction-requested(reaction) => { root.reaction-requested(reaction); }
+            share-requested => {
+                root.share-feedback = "";
+                root.share-modal-open = true;
+            }
         }
+    }
+
+    if (!root.loading && root.activity-error != "") : Text {
+        x: 4 * root.unit;
+        y: parent.height - 2.25 * root.unit;
+        width: parent.width - root.drawer-width - 8 * root.unit;
+        height: 2 * root.unit;
+        text: root.activity-error;
+        color: Theme.text-primary;
+        font-size: 0.85 * root.unit;
+        overflow: elide;
     }
 
     if (!root.loading && root.enrichment-summary != "") : ButtonSurface {
@@ -312,7 +352,7 @@ export component DetailsPage inherits Rectangle {
             padding-bottom: 0.75 * root.unit;
             spacing: 0.75 * root.unit;
 
-            if (root.vpn-notice && (!root.is-series || root.in-stream-view) && root.streams.length > 0) : Rectangle {
+            if (root.vpn-notice && (!root.is-series || root.showing-streams) && root.streams.length > 0) : Rectangle {
                 width: 100%;
                 height: 3.4 * root.unit;
                 background: transparent;
@@ -328,7 +368,7 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if (!root.is-series || root.in-stream-view) : Rectangle {
+            if (!root.is-series || root.showing-streams) : Rectangle {
                 height: 3.5 * root.unit;
                 border-radius: self.height / 2;
                 background: root.can-watch ? Theme.primary-accent : Theme.secondary-background;
@@ -384,26 +424,30 @@ export component DetailsPage inherits Rectangle {
 
                     SelectField {
                         unit: root.unit;
-                        height: 100%;
-                        field-width: 8.5 * root.unit;
+                        bar-height: 3.5 * root.unit;
+                        field-width: 11.5 * root.unit;
                         center-contents: true;
-                        value: root.active-stream-quality == "" ? "—" : root.active-stream-quality;
+                        label-font-size: 1.05 * root.unit;
+                        label-font-weight: 700;
+                        value: root.quality-range-active ? "Zakres jakości" : (root.active-stream-quality == "" ? "—" : root.active-stream-quality);
+                        unknown-quality-label: "Nieznana jakość";
                         options: root.stream-qualities;
                         open: root.quality-menu-open;
                         surface-color: transparent;
                         enabled: root.stream-qualities.length > 1;
                         toggle => { root.quality-menu-open = !root.quality-menu-open; }
                         selected(quality) => {
-                            root.active-stream-quality = quality;
                             root.quality-menu-open = false;
                             root.stream-quality-changed(quality);
                         }
                     }
                     SelectField {
                         unit: root.unit;
-                        height: 100%;
+                        bar-height: 3.5 * root.unit;
                         field-width: 8.5 * root.unit;
                         center-contents: true;
+                        label-font-size: 1.05 * root.unit;
+                        label-font-weight: 700;
                         value: root.active-stream-version == "" ? (root.can-watch ? "Nieoznaczone" : "—") : root.active-stream-version;
                         options: root.stream-versions;
                         open: root.version-menu-open;
@@ -418,7 +462,22 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if ((!root.is-series || root.in-stream-view) && root.can-watch) : Text {
+            if ((!root.is-series || root.showing-streams) && root.quality-range-active) : QualityRangeSlider {
+                unit: root.unit;
+                levels: root.quality-range-levels;
+                minimum: root.quality-range-minimum;
+                maximum: root.quality-range-maximum;
+                committed(minimum, maximum) => { root.quality-range-changed(minimum, maximum); }
+            }
+
+            if ((!root.is-series || root.showing-streams) && root.quality-range-active && !root.can-watch && root.streams.length > 0) : Text {
+                text: "Brak źródeł w tym zakresie dla wybranej wersji.";
+                color: Theme.text-secondary;
+                font-size: 0.8 * root.unit;
+                wrap: word-wrap;
+            }
+
+            if ((!root.is-series || root.showing-streams) && root.can-watch) : Text {
                 text: root.active-stream-version == ""
                     ? "Źródła nie mają oznaczenia wersji językowej."
                     : (root.active-stream-version == "Napisy"
@@ -428,7 +487,7 @@ export component DetailsPage inherits Rectangle {
                 font-size: 0.75 * root.unit;
                 wrap: word-wrap;
             }
-            if ((!root.is-series || root.in-stream-view) && root.streams.length > 0) : ButtonSurface {
+            if ((!root.is-series || root.showing-streams) && root.streams.length > 0) : ButtonSurface {
                 height: 2.4 * root.unit;
                 border-radius: 1.2 * root.unit;
                 background: self.has-hover ? Theme.overlay-hover : transparent;
@@ -450,7 +509,7 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if (root.advanced-sources-open && (!root.is-series || root.in-stream-view)) : HorizontalLayout {
+            if (root.advanced-sources-open && (!root.is-series || root.showing-streams)) : HorizontalLayout {
                 height: 2.75 * root.unit;
                 spacing: 0.75 * root.unit;
                 z: 10000;
@@ -492,7 +551,7 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if (root.advanced-sources-open && (!root.is-series || root.in-stream-view) && root.streams.length > 0) : Rectangle {
+            if (root.advanced-sources-open && (!root.is-series || root.showing-streams) && root.streams.length > 0) : Rectangle {
                 height: 3.4 * root.unit;
                 background: transparent;
 
@@ -516,7 +575,7 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if (root.is-series && !root.in-stream-view && root.is-in-library) : Rectangle {
+            if (root.is-series && !root.showing-streams) : Rectangle {
                 height: 2.8 * root.unit;
                 background: transparent;
 
@@ -524,8 +583,10 @@ export component DetailsPage inherits Rectangle {
                     x: 0.5 * root.unit;
                     y: (parent.height - self.height) / 2;
                     unit: root.unit;
-                    checked <=> root.notifications-enabled;
-                    toggled => { root.notifications-changed(root.notifications-enabled); }
+                    enabled: root.activity-ready;
+                    accessible-name: @tr("DETAIL_RECEIVE_NOTIF_SERIES" => "Receive notifications for new episodes");
+                    checked <=> root.following;
+                    toggled => { root.follow-requested(root.following); }
                 }
 
                 Text {
@@ -541,7 +602,7 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if (root.is-series && !root.in-stream-view && root.available-seasons.length > 0) : Rectangle {
+            if (root.is-series && !root.showing-streams && root.available-seasons.length > 0) : Rectangle {
                 height: 4 * root.unit;
                 background: transparent;
                 z: 10000;
@@ -600,7 +661,7 @@ export component DetailsPage inherits Rectangle {
 
             // `.search-bar { margin: 0 1.5rem 1rem 1.5rem }` — 0.5rem beyond the
             // container's own inset.
-            if (root.is-series && !root.in-stream-view) : HorizontalLayout {
+            if (root.is-series && !root.showing-streams) : HorizontalLayout {
                 height: 3 * root.unit;
                 padding-left: 0.5 * root.unit;
                 padding-right: 0.5 * root.unit;
@@ -614,7 +675,7 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if (root.is-series && root.in-stream-view) : HorizontalLayout {
+            if (root.is-series && root.showing-streams) : HorizontalLayout {
                 height: 3.5 * root.unit;
                 spacing: root.unit;
 
@@ -642,7 +703,7 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if (root.is-series && !root.in-stream-view) : ListView {
+            if (root.is-series && !root.showing-streams) : ListView {
                 vertical-stretch: 1;
                 for episode[index] in root.episodes : Video {
                     width: parent.width;
@@ -664,7 +725,7 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if ((!root.is-series || root.in-stream-view) && root.streams.length == 0 && root.stream-loading-count > 0) : VerticalLayout {
+            if ((!root.is-series || root.showing-streams) && root.streams.length == 0 && (root.loading || root.stream-loading-count > 0)) : VerticalLayout {
                 vertical-stretch: 1;
                 alignment: center;
                 spacing: 0.85 * root.unit;
@@ -673,7 +734,9 @@ export component DetailsPage inherits Rectangle {
 
                 Text {
                     width: 100%;
-                    text: @tr("STREMIO_TV_STREAMS_STILL_LOADING" => "{} addon is still loading...", root.stream-loading-count);
+                    text: root.stream-loading-count > 0
+                        ? @tr("STREMIO_TV_STREAMS_STILL_LOADING" => "{} addon is still loading...", root.stream-loading-count)
+                        : "Wyszukiwanie źródeł…";
                     color: Theme.text-secondary;
                     font-size: 0.95 * root.unit;
                     horizontal-alignment: center;
@@ -687,7 +750,7 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if ((!root.is-series || root.in-stream-view) && root.streams.length == 0 && root.stream-loading-count == 0) : VerticalLayout {
+            if ((!root.is-series || root.showing-streams) && root.streams.length == 0 && !root.loading && root.stream-loading-count == 0) : VerticalLayout {
                 vertical-stretch: 1;
                 padding-top: root.unit;
                 padding-bottom: root.unit;
@@ -746,7 +809,7 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if (root.advanced-sources-open && (!root.is-series || root.in-stream-view) && root.streams.length > 0) : ListView {
+            if (root.advanced-sources-open && (!root.is-series || root.showing-streams) && root.streams.length > 0) : ListView {
                 vertical-stretch: 1;
                 horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
@@ -754,7 +817,8 @@ export component DetailsPage inherits Rectangle {
                     private property <bool> matches-filters:
                         (root.active-stream-provider == "All"
                             || stream.provider == root.active-stream-provider)
-                        && stream.quality-tab == root.active-stream-quality;
+                        && (root.quality-range-active ? stream.quality-in-range
+                            : root.active-stream-quality == "Automatycznie" || stream.quality-tab == root.active-stream-quality);
                     width: parent.width;
                     // The additional 0.1rem preserves the web row gap while
                     // allowing ListView to virtualize off-screen streams.
@@ -787,7 +851,7 @@ export component DetailsPage inherits Rectangle {
                 }
             }
 
-            if ((!root.is-series || root.in-stream-view) && root.streams.length > 0 && root.stream-loading-count > 0) : VerticalLayout {
+            if ((!root.is-series || root.showing-streams) && root.streams.length > 0 && root.stream-loading-count > 0) : VerticalLayout {
                 height: 4 * root.unit;
                 spacing: 0.75 * root.unit;
                 Text {
@@ -820,7 +884,7 @@ export component DetailsPage inherits Rectangle {
         requested-x: root.stream-context-x;
         requested-y: root.stream-context-y;
         menu-width: 22 * root.unit;
-        menu-height: 16 * root.unit;
+        menu-height: 26 * root.unit;
         close-requested => { root.stream-context-open = false; }
 
         VerticalLayout {
@@ -835,6 +899,36 @@ export component DetailsPage inherits Rectangle {
                 clicked => {
                     root.stream-context-open = false;
                     root.play-stream(root.stream-context-id);
+                }
+            }
+            ContextMenuOption {
+                unit: root.unit;
+                label: "Odtwórz bez limitu czasu";
+                show-icon: true;
+                icon-source: @image-url("../assets/images/icons/play.svg");
+                clicked => {
+                    root.stream-context-open = false;
+                    root.play-stream-without-limit(root.stream-context-id);
+                }
+            }
+            ContextMenuOption {
+                unit: root.unit;
+                label: "Testuj wydanie (45 s)";
+                show-icon: true;
+                icon-source: @image-url("../assets/images/icons/play.svg");
+                clicked => {
+                    root.stream-context-open = false;
+                    root.test-stream(root.stream-context-id, false);
+                }
+            }
+            ContextMenuOption {
+                unit: root.unit;
+                label: "Testuj wydanie (5 min)";
+                show-icon: true;
+                icon-source: @image-url("../assets/images/icons/play.svg");
+                clicked => {
+                    root.stream-context-open = false;
+                    root.test-stream(root.stream-context-id, true);
                 }
             }
             ContextMenuOption {
@@ -935,15 +1029,20 @@ export component DetailsPage inherits Rectangle {
         open: root.share-modal-open;
         title: @tr("Share");
         dialog-width: 36 * root.unit;
-        dialog-height: 17 * root.unit;
+        dialog-height: 19 * root.unit;
         close-requested => { root.share-modal-open = false; }
 
         SharePrompt {
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
+            x: 0px;
+            y: 0px;
+            width: parent.width;
             unit: root.unit;
             url: root.share-url;
-            copy-requested(url) => { root.share-copy(url); }
+            feedback: root.share-feedback;
+            copy-requested(url) => {
+                root.share-feedback = root.share-copy(url)
+                    ? @tr("Link copied") : @tr("Could not copy the link");
+            }
             share-requested(platform, url) => { root.share-social(platform, url); }
         }
     }

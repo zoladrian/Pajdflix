@@ -1,0 +1,174 @@
+import { Theme } from "../theme.slint";
+
+component RangeThumb inherits Rectangle {
+    in property <string> label;
+    in property <int> value;
+    in property <int> minimum;
+    in property <int> maximum;
+    in property <bool> dragging;
+    callback adjusted(int);
+
+    width: 16px;
+    height: 16px;
+    border-radius: self.width / 2;
+    background: Theme.primary-accent;
+    border-width: focus.has-focus || root.dragging ? 2px : 1px;
+    border-color: focus.has-focus || root.dragging ? Theme.text-primary : Theme.secondary-background;
+    forward-focus: focus;
+
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: 1;
+    accessible-orientation: Orientation.horizontal;
+    accessible-action-increment => { root.adjusted(root.value + 1); }
+    accessible-action-decrement => { root.adjusted(root.value - 1); }
+    accessible-action-set-value(value) => {
+        if (value.is-float()) { root.adjusted(round(value.to-float())); }
+    }
+
+    public function focus-thumb() { focus.focus(); }
+    focus := FocusScope {
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow || event.text == Key.DownArrow) {
+                root.adjusted(root.value - 1);
+                return accept;
+            }
+            if (event.text == Key.RightArrow || event.text == Key.UpArrow) {
+                root.adjusted(root.value + 1);
+                return accept;
+            }
+            if (event.text == Key.Home) {
+                root.adjusted(root.minimum);
+                return accept;
+            }
+            if (event.text == Key.End) {
+                root.adjusted(root.maximum);
+                return accept;
+            }
+            reject
+        }
+    }
+}
+
+export component QualityRangeSlider inherits Rectangle {
+    in property <length> unit: Theme.root-font-size;
+    in property <[string]> levels;
+    in property <int> minimum;
+    in property <int> maximum;
+    callback committed(int, int);
+
+    private property <int> last-level: max(1, root.levels.length - 1);
+    private property <length> inset: 16px;
+    private property <length> rail-width: max(1px, root.width - 2 * root.inset);
+    private property <int> draft-minimum;
+    private property <int> draft-maximum;
+    private property <int> shown-minimum: pointer.pressed ? root.draft-minimum : root.minimum;
+    private property <int> shown-maximum: pointer.pressed ? root.draft-maximum : root.maximum;
+    private property <bool> dragging-minimum;
+
+    height: 4.75 * root.unit;
+    border-radius: 10px;
+    background: Theme.overlay-color;
+
+    function step-at(position: length) -> int {
+        return clamp(round((position - root.inset) / root.rail-width * root.last-level), 0, root.last-level);
+    }
+
+    function update-drag(position: length) {
+        let step = root.step-at(position);
+        if (root.minimum == root.maximum && root.draft-minimum == root.draft-maximum) {
+            if (step < root.draft-minimum) { root.dragging-minimum = true; }
+            if (step > root.draft-maximum) { root.dragging-minimum = false; }
+        }
+        if (root.dragging-minimum) {
+            root.draft-minimum = min(step, root.draft-maximum);
+        } else {
+            root.draft-maximum = max(step, root.draft-minimum);
+        }
+    }
+
+    Text {
+        x: root.inset;
+        y: 0.5 * root.unit;
+        width: root.rail-width;
+        text: root.shown-minimum == root.shown-maximum ? root.levels[root.shown-minimum]
+            : root.levels[root.shown-minimum] + " – " + root.levels[root.shown-maximum];
+        color: Theme.text-primary;
+        font-size: 0.85 * root.unit;
+        font-weight: 650;
+    }
+
+    rail := Rectangle {
+        x: root.inset;
+        y: 2.5 * root.unit;
+        width: root.rail-width;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.text-muted.with-alpha(0.35);
+
+        Rectangle {
+            x: parent.width * root.shown-minimum / root.last-level;
+            width: parent.width * (root.shown-maximum - root.shown-minimum) / root.last-level;
+            height: parent.height;
+            border-radius: 2px;
+            background: Theme.primary-accent;
+        }
+    }
+
+    for level[index] in root.levels : Text {
+        x: clamp(root.inset + rail.width * index / root.last-level - self.preferred-width / 2,
+            8px, root.width - self.preferred-width - 8px);
+        y: 3.3 * root.unit;
+        text: level;
+        color: index >= root.shown-minimum && index <= root.shown-maximum ? Theme.text-secondary : Theme.text-muted;
+        font-size: 0.71 * root.unit;
+    }
+
+    lower := RangeThumb {
+        x: rail.x + rail.width * root.shown-minimum / root.last-level - self.width / 2;
+        y: rail.y + (rail.height - self.height) / 2;
+        value: root.shown-minimum;
+        minimum: 0;
+        maximum: root.shown-maximum;
+        label: "Minimalna jakość " + root.levels[self.value];
+        dragging: pointer.pressed && root.dragging-minimum;
+        adjusted(value) => { root.committed(clamp(value, 0, root.maximum), root.maximum); }
+    }
+
+    upper := RangeThumb {
+        x: rail.x + rail.width * root.shown-maximum / root.last-level - self.width / 2;
+        y: rail.y + (rail.height - self.height) / 2;
+        value: root.shown-maximum;
+        minimum: root.shown-minimum;
+        maximum: root.last-level;
+        label: "Maksymalna jakość " + root.levels[self.value];
+        dragging: pointer.pressed && !root.dragging-minimum;
+        adjusted(value) => { root.committed(root.minimum, clamp(value, root.minimum, root.last-level)); }
+    }
+
+    pointer := TouchArea {
+        y: rail.y - 13px;
+        width: root.width;
+        height: 26px;
+        mouse-cursor: self.pressed ? MouseCursor.grabbing : MouseCursor.pointer;
+        pointer-event(event) => {
+            if (event.button != PointerEventButton.left) { return; }
+            if (event.kind == PointerEventKind.down) {
+                root.draft-minimum = root.minimum;
+                root.draft-maximum = root.maximum;
+                root.dragging-minimum = self.mouse-x < rail.x + rail.width * (root.minimum + root.maximum) / (2 * root.last-level);
+                root.update-drag(self.mouse-x);
+                if (root.dragging-minimum) { lower.focus-thumb(); } else { upper.focus-thumb(); }
+            } else if (event.kind == PointerEventKind.up) {
+                root.update-drag(self.mouse-x);
+                root.committed(root.draft-minimum, root.draft-maximum);
+            }
+        }
+        moved => {
+            if (self.pressed) { root.update-drag(self.mouse-x); }
+        }
+    }
+}

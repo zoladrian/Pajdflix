@@ -9,6 +9,9 @@ export struct MediaCardItem {
     poster-url: string,
     poster: image,
     description: string,
+    imdb-rating: string,
+    rt-rating: string,
+    metacritic-rating: string,
     show-checkmark: bool,
     show-progress: bool,
     progress-value: float,
@@ -351,6 +354,10 @@ export component MediaCard inherits Rectangle {
                 }
             }
         }
+
+        // No UI rating overlay on posters: RPDB (and similar) already bake
+        // the smaller IMDb / RT / Metacritic badges into the poster image.
+        // Drawing another row here stacked duplicates on top of those.
     }
 
     Rectangle {

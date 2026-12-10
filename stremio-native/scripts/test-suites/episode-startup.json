@@ -1,0 +1,52 @@
+{
+  "cases": [
+    {
+      "kind": "series",
+      "id": "tt14688458:2:9",
+      "name": "Silo S02E09",
+      "scenario": "late_video_bytes"
+    },
+    {
+      "kind": "series",
+      "id": "tt1266020:1:4",
+      "name": "Parks and Recreation S01E04",
+      "scenario": "fast_start_control"
+    },
+    {
+      "kind": "series",
+      "id": "tt0306414:2:5",
+      "name": "The Wire S02E05",
+      "scenario": "repeated_timeouts"
+    },
+    {
+      "kind": "series",
+      "id": "tt14452776:2:5",
+      "name": "The Bear S02E05",
+      "scenario": "several_attempts_before_start"
+    },
+    {
+      "kind": "series",
+      "id": "tt1475582:1:3",
+      "name": "Sherlock S01E03",
+      "scenario": "short_clip_and_wrong_file_regression"
+    },
+    {
+      "kind": "series",
+      "id": "tt14688458:2:10",
+      "name": "Silo S02E10",
+      "scenario": "continued_transfer_after_35_seconds"
+    },
+    {
+      "kind": "series",
+      "id": "tt4574334:3:5",
+      "name": "Stranger Things S03E05",
+      "scenario": "repeated_timeouts_and_buffering"
+    },
+    {
+      "kind": "series",
+      "id": "tt7366338:1:3",
+      "name": "Chernobyl S01E03",
+      "scenario": "mixed_outcomes_on_same_source_list"
+    }
+  ]
+}

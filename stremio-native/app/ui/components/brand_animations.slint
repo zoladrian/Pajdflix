@@ -1,0 +1,130 @@
+import { ButtonSurface } from "button.slint";
+
+export component PajdflixIntro inherits ButtonSurface {
+    callback finished;
+    private property <int> elapsed-ms: 0;
+
+    pure function smooth-step(value: float) -> float {
+        let t = max(0.0, min(1.0, value));
+        return t * t * (3.0 - 2.0 * t);
+    }
+
+    background: black;
+    focus-outline-size: 0px;
+    accessible-name: @tr("Skip Pajdflix intro");
+    clicked => { root.finished(); }
+
+    Timer {
+        interval: 16ms;
+        running: root.elapsed-ms < 3000;
+        triggered => {
+            root.elapsed-ms += 16;
+            if (root.elapsed-ms >= 3000) {
+                root.finished();
+            }
+        }
+    }
+
+    wordmark := Rectangle {
+        width: min(parent.width * 0.9, 1200px, parent.height * 3);
+        height: self.width / 3;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        property <length> unit: self.width / 660;
+        background: transparent;
+
+        Image {
+            source: @image-url("../assets/images/pajdflix-intro-mark.svg");
+            x: (303 - 264 * root.smooth-step((root.elapsed-ms - 1100) / 1150.0)) * parent.unit;
+            y: 0px;
+            width: 54 * parent.unit;
+            height: parent.height;
+            image-fit: fill;
+            opacity: root.smooth-step(root.elapsed-ms / 500.0);
+        }
+
+        Rectangle {
+            x: 100 * parent.unit;
+            y: 0px;
+            width: 485 * parent.unit * root.smooth-step((root.elapsed-ms - 1250) / 1100.0);
+            height: parent.height;
+            clip: true;
+
+            Image {
+                source: @image-url("../assets/images/pajdflix-intro-letters.svg");
+                x: -parent.x;
+                y: 0px;
+                width: wordmark.width;
+                height: parent.height;
+                image-fit: fill;
+            }
+        }
+    }
+}
+
+export component PajdflixMovieLoading inherits Rectangle {
+    in property <bool> motion-enabled: true;
+    callback open-details();
+    private property <int> elapsed-ms: 0;
+    private property <length> gap: min(24px, root.height * 0.11);
+
+    pure function pulse(period: float) -> float {
+        return 1.0 - 0.275 * (1.0 - Math.cos(360deg * root.elapsed-ms / period));
+    }
+
+    Timer {
+        interval: 16ms;
+        running: root.motion-enabled;
+        triggered => { root.elapsed-ms = Math.mod(root.elapsed-ms + 16, 26000); }
+    }
+
+    artwork := ButtonSurface {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height - root.gap - label.height) / 2;
+        width: min(110px, root.height / 2, root.width * 0.6);
+        height: self.width;
+        border-radius: self.width / 2;
+        background: self.has-hover ? #ffffff12 : transparent;
+        accessible-name: "Źródła i transfer";
+        clicked => { root.open-details(); }
+
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: self.x;
+            width: parent.width * 105 / 120;
+            height: self.width;
+            border-radius: self.width / 2;
+            border-width: parent.width * 3 / 120;
+            border-color: #e5091417;
+            background: transparent;
+        }
+        Image {
+            width: 100%;
+            height: 100%;
+            source: @image-url("../assets/images/pajdflix-loading-ring.svg");
+            transform-rotation: 360deg * Math.mod(root.elapsed-ms, 1300) / 1300;
+            transform-origin: { x: self.width / 2, y: self.height / 2 };
+        }
+        Image {
+            width: 100%;
+            height: 100%;
+            source: @image-url("../assets/images/pajdflix-loading-mark.svg");
+            opacity: root.pulse(2600);
+        }
+    }
+
+    label := Text {
+        x: 0px;
+        y: artwork.y + artwork.height + root.gap;
+        width: 100%;
+        height: 18px;
+        text: artwork.has-hover ? "ŹRÓDŁA I TRANSFER" : @tr("LOADING MOVIE");
+        color: #999999;
+        font-family: "Arial";
+        font-size: 12px;
+        letter-spacing: 3px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        opacity: root.pulse(2000);
+    }
+}

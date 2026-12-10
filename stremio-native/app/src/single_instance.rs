@@ -12,9 +12,12 @@ use tokio::{
     time::timeout,
 };
 
-const INSTANCE_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 35_984);
+pub(crate) const INSTANCE_ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 35_984);
 const PROTOCOL_MAGIC: &str = "STREMIO_NATIVE/1";
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
+/// Retries when the previous instance still holds the port while shutting down.
+const ACQUIRE_ATTEMPTS: u32 = 12;
+const ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AppCommand {
@@ -42,30 +45,55 @@ struct StartupArguments {
 pub async fn acquire(args: impl IntoIterator<Item = OsString>) -> anyhow::Result<InstanceStartup> {
     let arguments = parse_arguments(args);
     let initial_command = arguments.command.map(AppCommand::Open);
+    let mut last_forward_error: Option<anyhow::Error> = None;
 
-    let listener = match std::net::TcpListener::bind(INSTANCE_ADDRESS) {
-        Ok(listener) => listener,
-        Err(error) if error.kind() == ErrorKind::AddrInUse => {
-            let command = initial_command.unwrap_or(AppCommand::Activate);
-            forward(command).await?;
-            return Ok(InstanceStartup::Forwarded);
-        }
-        Err(error) => {
-            return Err(anyhow::anyhow!(
-                "failed to reserve the Stremio instance endpoint {INSTANCE_ADDRESS}: {error}"
-            ));
-        }
-    };
+    for attempt in 0..ACQUIRE_ATTEMPTS {
+        let listener = match std::net::TcpListener::bind(INSTANCE_ADDRESS) {
+            Ok(listener) => listener,
+            Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                let command = initial_command
+                    .clone()
+                    .unwrap_or(AppCommand::Activate);
+                match forward(command).await {
+                    Ok(()) => return Ok(InstanceStartup::Forwarded),
+                    Err(forward_error) => {
+                        // Primary often keeps the TCP port briefly after the UI
+                        // channel is already gone ("shutting down"). Wait and
+                        // try to become the new primary instead of failing.
+                        tracing::warn!(
+                            %forward_error,
+                            attempt,
+                            "existing instance did not accept the command; retrying"
+                        );
+                        last_forward_error = Some(forward_error);
+                        tokio::time::sleep(ACQUIRE_RETRY_DELAY).await;
+                        continue;
+                    }
+                }
+            }
+            Err(error) => {
+                return Err(anyhow::anyhow!(
+                    "failed to reserve the Stremio instance endpoint {INSTANCE_ADDRESS}: {error}"
+                ));
+            }
+        };
 
-    listener.set_nonblocking(true)?;
-    let listener = TcpListener::from_std(listener)?;
-    let (commands_tx, commands_rx) = mpsc::unbounded_channel();
-    tokio::spawn(accept_commands(listener, commands_tx));
+        listener.set_nonblocking(true)?;
+        let listener = TcpListener::from_std(listener)?;
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        tokio::spawn(accept_commands(listener, commands_tx));
 
-    Ok(InstanceStartup::Primary(PrimaryInstance {
-        initial_command,
-        commands: commands_rx,
-        start_hidden: arguments.start_hidden,
+        return Ok(InstanceStartup::Primary(PrimaryInstance {
+            initial_command,
+            commands: commands_rx,
+            start_hidden: arguments.start_hidden,
+        }));
+    }
+
+    Err(last_forward_error.unwrap_or_else(|| {
+        anyhow::anyhow!(
+            "timed out waiting for the previous Stremio instance to release {INSTANCE_ADDRESS}"
+        )
     }))
 }
 
@@ -90,13 +118,27 @@ fn is_open_command(value: &str) -> bool {
 
 async fn accept_commands(listener: TcpListener, commands: UnboundedSender<AppCommand>) {
     loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(connection) => connection,
-            Err(error) => {
-                tracing::warn!(%error, "single-instance command listener stopped");
-                return;
-            }
+        if commands.is_closed() {
+            // Dropping `listener` frees the port so a restart can bind immediately.
+            tracing::info!("single-instance listener stopping; command channel closed");
+            return;
+        }
+        let (stream, peer) = tokio::select! {
+            connection = listener.accept() => match connection {
+                Ok(connection) => connection,
+                Err(error) => {
+                    tracing::warn!(%error, "single-instance command listener stopped");
+                    return;
+                }
+            },
+            // Wake periodically so a closed command channel releases the port
+            // without waiting for another activate connection.
+            _ = tokio::time::sleep(ACQUIRE_RETRY_DELAY) => continue,
         };
+        if commands.is_closed() {
+            tracing::info!("single-instance listener stopping; command channel closed");
+            return;
+        }
         if !peer.ip().is_loopback() {
             continue;
         }

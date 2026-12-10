@@ -452,6 +452,18 @@ pub fn sync(
     pagination_gate().observe(PaginationScope::Discover, pagination_identity);
     ui.set_discover_has_next_page(pagination_identity.is_some());
 
+    let selected_genre = discover.selected.as_ref().and_then(|selected| {
+        let path = &selected.request.path;
+        if !matches!(path.r#type.as_str(), "movie" | "series") {
+            return None;
+        }
+        path.extra
+            .iter()
+            .find(|extra| extra.name == "genre")
+            .and_then(|extra| crate::home_catalogs::canonical_genre_id(&extra.value))
+            .map(|genre| (path.r#type.as_str(), genre))
+    });
+
     // Calculate items count first to compute indices
     let estimated_count = {
         let _span = tracing::info_span!("compute_discover_metrics").entered();
@@ -472,7 +484,11 @@ pub fn sync(
     for page in &discover.catalog {
         if let Some(Loadable::Ready(items)) = &page.content {
             for item in items {
-                if crate::models::catalog_item_is_visible(item) {
+                if crate::models::catalog_item_is_visible(item)
+                    && selected_genre.is_none_or(|(kind, genre)| {
+                        item.r#type == kind && crate::home_catalogs::matches_catalog_genre(item, genre)
+                    })
+                {
                     raw_items.push(item);
                 }
             }
@@ -676,18 +692,24 @@ pub fn sync(
 
     ui.set_discover_rows(slint::ModelRc::new(rows_model));
 
-    // Auto-select the first item for preview on catalog load if no item is selected yet (matching web behavior)
-    if navigation.snapshot().discover_preview_id.is_none()
-        && let Some(first_item) = raw_items.first()
-    {
-        let media_id = first_item.id.clone();
-        let media_type = first_item.r#type.clone();
-        let video_id = first_item.behavior_hints.default_video_id.clone();
-        let transition = navigation.dispatch(NavigationIntent::SelectDiscoverPreview {
-            media_id: media_id.clone(),
-        });
-        if transition.changed {
-            load_meta_details_for_video(runtime, media_id, Some(media_type), video_id);
+    let preview_id = navigation.snapshot().discover_preview_id;
+    if !preview_id.is_some_and(|id| raw_items.iter().any(|item| item.id == id)) {
+        ui.set_discover_has_preview(false);
+        if let Some(first_item) = raw_items.first() {
+            let media_id = first_item.id.clone();
+            let transition = navigation.dispatch(NavigationIntent::SelectDiscoverPreview {
+                media_id: media_id.clone(),
+            });
+            if transition.changed {
+                load_meta_details_for_video(
+                    runtime,
+                    media_id,
+                    Some(first_item.r#type.clone()),
+                    first_item.behavior_hints.default_video_id.clone(),
+                );
+            }
+        } else {
+            navigation.dispatch(NavigationIntent::ClearDiscoverPreview);
         }
     }
     crate::localized_titles::hydrate_from_runtime(ui, runtime);

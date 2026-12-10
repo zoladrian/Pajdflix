@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::mpv_integration::NativePlaybackBridge;
 use crate::{
-    AppModel, AppModelField, MainWindow, OmniphonyAudioSettings as SlintOmniphonyAudioSettings,
+    AppModel, AppModelField, ChipOption, MainWindow, OmniphonyAudioSettings as SlintOmniphonyAudioSettings,
 };
 use core_env::DesktopEnv;
 use playback_mpv::{OmniphonyAudioSettings as PlaybackOmniphonyAudioSettings, SpatialAudioMode};
@@ -20,6 +20,26 @@ use stremio_core::{
         streaming_server::Settings as StreamingServerSettings,
     },
 };
+
+pub fn publish_home_genres(ui: &MainWindow) {
+    let movies = crate::home_catalogs::selected_movie_genre_ids();
+    let series = crate::home_catalogs::chosen_series_genre_ids();
+    ui.set_settings_home_genres(slint::ModelRc::new(slint::VecModel::from(genre_chips(&movies))));
+    ui.set_settings_home_series_genres(slint::ModelRc::new(slint::VecModel::from(genre_chips(
+        &series,
+    ))));
+}
+
+fn genre_chips(selected: &[String]) -> Vec<ChipOption> {
+    crate::home_catalogs::GENRE_CHOICES
+        .iter()
+        .map(|(id, label)| ChipOption {
+            label: (*label).into(),
+            value: (*id).into(),
+            active: selected.iter().any(|genre| genre == id),
+        })
+        .collect()
+}
 
 const SPATIAL_AUDIO_MODE_SETTING: &str = "spatial_audio_mode";
 const OMNIPHONY_AUDIO_SETTING: &str = "omniphony_audio_settings";
@@ -824,6 +844,7 @@ pub fn setup(
 ) {
     ui.set_settings_interface_language_options(interface_language_options());
     ui.set_settings_thumbnail_previews(config.thumbnail_previews_enabled);
+    ui.set_settings_playback_diagnostics(config.show_playback_diagnostics);
     let omniphony_decoder_available =
         native_playback.is_some_and(NativePlaybackBridge::omniphony_decoder_available);
     ui.set_settings_omniphony_audio_available(omniphony_decoder_available);
@@ -1104,6 +1125,122 @@ pub fn setup(
             });
         }
     });
+    ui.on_settings_change_playback_startup_mode({
+        let weak = ui.as_weak();
+        move |value| {
+            let Some(mode) = crate::startup_diagnostics::StartupMode::from_label(value.as_str()) else { return; };
+            let mut config = crate::config::load_config();
+            config.playback_startup_mode = mode;
+            crate::config::save_config(&config);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_settings_playback_startup_mode(mode.label().into());
+            }
+        }
+    });
+    ui.on_settings_change_playback_source_preference({
+        let weak = ui.as_weak();
+        move |value| {
+            let Some(preference) = stream_ranking::SourcePreference::from_label(value.as_str()) else { return; };
+            let mut config = crate::config::load_config();
+            config.playback_source_preference = preference;
+            crate::config::save_config(&config);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_settings_playback_source_preference(preference.label().into());
+            }
+        }
+    });
+    ui.on_settings_toggle_home_genre({
+        let runtime = runtime.clone();
+        let weak = ui.as_weak();
+        move |genre_id| {
+            let genre_id = genre_id.to_string();
+            if !crate::home_catalogs::GENRE_CHOICES.iter().any(|(id, _)| *id == genre_id) {
+                return;
+            }
+            let mut config = crate::config::load_config();
+            let mut ids = if config.home_movie_genres.is_empty() {
+                crate::home_catalogs::default_movie_genre_ids()
+            } else {
+                crate::home_catalogs::sanitize_genres(&config.home_movie_genres)
+            };
+            if let Some(position) = ids.iter().position(|genre| genre == &genre_id) {
+                if ids.len() == 1 {
+                    return;
+                }
+                ids.remove(position);
+            } else if ids.len() < crate::home_catalogs::MAX_HOME_GENRES {
+                ids.push(genre_id);
+            } else {
+                return;
+            }
+            config.home_movie_genres = ids.clone();
+            crate::config::save_config(&config);
+            let saved = ids.join(",");
+            if let Some(ui) = weak.upgrade() {
+                publish_home_genres(&ui);
+            }
+            tokio::spawn(async move {
+                if let Ok(profile) = crate::profiles::active_profile_id().await {
+                    if let Err(error) = crate::profiles::set_setting(&profile, "home_movie_genres", &saved).await {
+                        tracing::warn!(%error, "home_movie_genres_save_failed");
+                    }
+                }
+            });
+            runtime.dispatch(RuntimeAction {
+                field: Some(AppModelField::Board),
+                action: Action::Load(ActionLoad::CatalogsWithExtra(
+                    stremio_core::models::catalogs_with_extra::Selected { r#type: None, extra: vec![] },
+                )),
+            });
+            runtime.dispatch(RuntimeAction {
+                field: Some(AppModelField::Board),
+                action: Action::CatalogsWithExtra(stremio_core::runtime::msg::ActionCatalogsWithExtra::LoadRange(0..2)),
+            });
+        }
+    });
+    ui.on_settings_toggle_home_series_genre({
+        let runtime = runtime.clone();
+        let weak = ui.as_weak();
+        move |genre_id| {
+            let genre_id = genre_id.to_string();
+            if !crate::home_catalogs::GENRE_CHOICES.iter().any(|(id, _)| *id == genre_id) {
+                return;
+            }
+            let mut config = crate::config::load_config();
+            let mut ids = crate::home_catalogs::normalize_genre_ids(&config.home_series_genres);
+            if let Some(position) = ids.iter().position(|genre| genre == &genre_id) {
+                ids.remove(position);
+            } else if ids.len() < crate::home_catalogs::MAX_HOME_GENRES {
+                ids.push(genre_id);
+            } else {
+                return;
+            }
+            config.home_series_genres = ids.clone();
+            crate::config::save_config(&config);
+            let saved = ids.join(",");
+            if let Some(ui) = weak.upgrade() {
+                publish_home_genres(&ui);
+            }
+            tokio::spawn(async move {
+                if let Ok(profile) = crate::profiles::active_profile_id().await {
+                    if let Err(error) = crate::profiles::set_setting(&profile, "home_series_genres", &saved).await {
+                        tracing::warn!(%error, "home_series_genres_save_failed");
+                    }
+                }
+            });
+            runtime.dispatch(RuntimeAction {
+                field: Some(AppModelField::Board),
+                action: Action::Load(ActionLoad::CatalogsWithExtra(
+                    stremio_core::models::catalogs_with_extra::Selected { r#type: None, extra: vec![] },
+                )),
+            });
+            runtime.dispatch(RuntimeAction {
+                field: Some(AppModelField::Board),
+                action: Action::CatalogsWithExtra(stremio_core::runtime::msg::ActionCatalogsWithExtra::LoadRange(0..2)),
+            });
+        }
+    });
+
     ui.on_change_children_recommendations({
         let runtime = runtime.clone();
         let ui_weak = ui.as_weak();
@@ -1277,10 +1414,7 @@ pub fn setup(
 
     // Shutdown streaming server callback
     ui.on_shutdown_server(move || {
-        tracing::info!("Closing the app and streaming server...");
-        if let Err(error) = slint::quit_event_loop() {
-            tracing::error!(%error, "failed to stop the UI event loop");
-        }
+        crate::tray::request_application_quit("settings shutdown");
     });
 
     // Hardware acceleration toggle callback
@@ -1326,6 +1460,18 @@ pub fn setup(
                 playback.set_thumbnail_previews_enabled(enabled);
             }
             tracing::info!(enabled, "timeline thumbnail preview preference changed");
+        }
+    });
+
+    ui.on_settings_change_playback_diagnostics({
+        let ui = ui.as_weak();
+        move |enabled| {
+            let mut config = crate::config::load_config();
+            config.show_playback_diagnostics = enabled;
+            crate::config::save_config(&config);
+            if let Some(ui) = ui.upgrade() {
+                ui.set_settings_playback_diagnostics(enabled);
+            }
         }
     });
 
@@ -1857,6 +2003,8 @@ pub fn sync(
 ) {
     let _span = tracing::info_span!("apply_ui_settings").entered();
     ui.set_settings_preferred_polish_version(crate::config::with_config(|c| c.preferred_polish_version.clone()).into());
+    ui.set_settings_playback_startup_mode(crate::config::with_config(|c| c.playback_startup_mode.label()).into());
+    ui.set_settings_playback_source_preference(crate::config::with_config(|c| c.playback_source_preference.label()).into());
     let locale = map_interface_language_to_locale(&settings.interface_language);
     if let Err(error) = slint::select_bundled_translation(locale) {
         tracing::error!(%error, %locale, "failed to select bundled translation on sync");

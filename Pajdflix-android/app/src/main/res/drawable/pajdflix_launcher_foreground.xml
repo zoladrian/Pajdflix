@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<inset xmlns:android="http://schemas.android.com/apk/res/android"
+    android:insetLeft="30%" android:insetRight="30%"
+    android:insetTop="24.4%" android:insetBottom="24.4%">
+    <bitmap android:src="@drawable/pajdflix_mark" android:gravity="fill" android:filter="true" />
+</inset>

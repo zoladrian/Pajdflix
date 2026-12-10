@@ -10,6 +10,25 @@ const DEFAULT_TRACKERS_URL: &str =
 const REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60); // 24 hours
 const REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60); // Check every hour
 
+pub fn normalize_tracker_sources(sources: Vec<String>) -> Vec<String> {
+    sources
+        .into_iter()
+        .filter_map(|source| {
+            let decoded = urlencoding::decode(&source)
+                .map(|cow| cow.into_owned())
+                .unwrap_or(source);
+            let trimmed = decoded.trim();
+            if trimmed.is_empty() || trimmed.starts_with("dht:") {
+                None
+            } else if let Some(tracker) = trimmed.strip_prefix("tracker:") {
+                (!tracker.is_empty()).then(|| tracker.to_string())
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+        .collect()
+}
+
 /// Trait for tracker persistence (implemented by AppState or similar)
 /// This allows enginefs to persist trackers without depending on server crate
 pub trait TrackerStorage: Send + Sync {

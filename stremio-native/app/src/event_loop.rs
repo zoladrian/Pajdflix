@@ -8,7 +8,10 @@ use crate::{
 use core_env::DesktopEnv;
 use futures::StreamExt;
 use slint::{ComponentHandle, Model, ModelRc};
-use std::sync::Arc;
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use stremio_core::{
     models::common::Loadable,
     runtime::{
@@ -46,23 +49,41 @@ fn update_vec_model<T: Clone + 'static>(
 pub(crate) fn project_stream_selection_views(
     ui: &MainWindow,
     ui_weak: &slint::Weak<MainWindow>,
-    stream_selection_views: Vec<crate::playback::StreamSelectionView>,
+    mut stream_selection_views: Vec<crate::playback::StreamSelectionView>,
     polish_production: bool,
     selections: &PlaybackSelections,
 ) {
+    let _work = crate::ui_watchdog::Work::begin(crate::ui_watchdog::Phase::SourceListProjection);
+    stream_selection_views.retain(|view| {
+        crate::models::details::matches_requested_episode(view.episode_id.as_deref())
+    });
     let has_torrent = stream_selection_views.iter().any(|link| link.torrent);
     let provider = ui.get_detail_active_stream_provider();
     if provider != "All" && !stream_selection_views.iter().any(|v| v.provider == provider.as_str()) {
         ui.set_detail_active_stream_provider("All".into());
     }
     let picker = selections.picker_for_views(&stream_selection_views, ui.get_detail_active_stream_provider().as_str());
+    let quality_range = stream_ranking::QualityRange::parse(&picker.quality);
+    if let Some(range) = quality_range {
+        let (minimum, maximum) = range.bounds();
+        ui.set_detail_quality_range_minimum(minimum as i32);
+        ui.set_detail_quality_range_maximum(maximum as i32);
+    }
+    ui.set_detail_quality_range_active(quality_range.is_some());
     ui.set_detail_can_watch(picker.available);
     ui.set_detail_active_stream_version(picker.version.into());
     ui.set_detail_stream_versions(ModelRc::new(slint::VecModel::from(
         picker.versions.into_iter().map(slint::SharedString::from).collect::<Vec<_>>() )));
     ui.set_detail_active_stream_quality(picker.quality.into());
+    let mut qualities = picker.qualities;
+    if quality_range.is_some() && qualities.is_empty() {
+        qualities.push(stream_ranking::polish_versions::AUTO.into());
+    }
+    if !qualities.is_empty() {
+        qualities.insert(1, crate::playback::QUALITY_RANGE_LABEL.into());
+    }
     ui.set_detail_stream_qualities(ModelRc::new(slint::VecModel::from(
-        picker.qualities.into_iter().map(slint::SharedString::from).collect::<Vec<_>>() )));
+        qualities.into_iter().map(slint::SharedString::from).collect::<Vec<_>>() )));
     let stream_links: Vec<StreamLink> = stream_selection_views
         .into_iter()
         .map(|link| {
@@ -89,6 +110,7 @@ pub(crate) fn project_stream_selection_views(
                 )),
                 score_summary: score_summary.into(),
                 filtered: link.filtered,
+                quality_in_range: quality_range.is_some_and(|range| range.contains(&link.quality_tab)),
                 quality_tab: link.quality_tab.into(),
             }
         })
@@ -118,7 +140,9 @@ fn schedule_debrid_annotations(
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
     playback_selections: Arc<PlaybackSelections>,
     ui_weak: slint::Weak<MainWindow>,
+    navigation: NavigationController,
 ) {
+    let route_revision = navigation.snapshot().revision;
     let (generation, candidates) = playback_selections.debrid_candidates();
     if candidates.is_empty() {
         return;
@@ -165,7 +189,9 @@ fn schedule_debrid_annotations(
             .into_iter()
             .flatten()
             .collect();
-        if !playback_selections.apply_debrid_availability(generation, availability) {
+        if navigation.snapshot().revision != route_revision
+            || !playback_selections.apply_debrid_availability(generation, availability)
+        {
             return;
         }
         let (views, polish_production) = {
@@ -176,7 +202,7 @@ fn schedule_debrid_annotations(
             )
         };
         let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui_weak.upgrade() {
+            if navigation.snapshot().revision == route_revision && let Some(ui) = ui_weak.upgrade() {
                 project_stream_selection_views(&ui, &ui_weak, views, polish_production, &playback_selections);
             }
         });
@@ -289,6 +315,66 @@ fn resolve_trailer(
     playback_selections.resolve_trailer_for_meta_id(&model, meta_id)
 }
 
+struct StreamingStats {
+    download: String,
+    upload: String,
+    uploaded: String,
+    uploaded_bytes: u64,
+    peers: i32,
+    progress: f32,
+    progress_known: bool,
+}
+
+struct StreamingProjection {
+    stats: Option<StreamingStats>,
+    devices: Vec<CastDevice>,
+    devices_loading: bool,
+    traffic: crate::torrent_traffic::TorrentTrafficReport,
+}
+
+impl StreamingProjection {
+    fn apply(self, ui: &MainWindow) {
+        let _work = crate::ui_watchdog::Work::begin(crate::ui_watchdog::Phase::StreamingStats);
+        let torrent_active = self.stats.is_some();
+        let stats = self.stats.unwrap_or_else(|| StreamingStats {
+            download: String::new(),
+            upload: String::new(),
+            uploaded: "0 B".to_owned(),
+            uploaded_bytes: 0,
+            peers: 0,
+            progress: 0.0,
+            progress_known: false,
+        });
+        ui.set_player_download_speed(stats.download.into());
+        ui.set_player_upload_speed(stats.upload.into());
+        ui.set_player_uploaded_bytes(stats.uploaded.into());
+        ui.set_player_seeding_status(
+            crate::torrent_traffic::player_seeding_status(
+                &self.traffic,
+                torrent_active,
+                stats.uploaded_bytes,
+            )
+            .into(),
+        );
+        ui.set_player_peer_count(stats.peers);
+        ui.set_player_stream_progress(stats.progress);
+        ui.set_player_download_progress_known(stats.progress_known);
+        ui.set_settings_streaming_upload_total(
+            crate::torrent_traffic::settings_status_label(&self.traffic).into(),
+        );
+        ui.set_settings_streaming_seeding(false);
+        let current = ui.get_player_cast_devices();
+        let unchanged = current.row_count() == self.devices.len()
+            && current.iter().zip(&self.devices).all(|(old, new)| {
+                old.id == new.id && old.name == new.name
+            });
+        if !unchanged {
+            ui.set_player_cast_devices(ModelRc::new(slint::VecModel::from(self.devices)));
+        }
+        ui.set_player_cast_devices_loading(self.devices_loading);
+    }
+}
+
 pub fn start_event_loop(
     mut rx: futures::channel::mpsc::Receiver<RuntimeEvent<DesktopEnv, AppModel>>,
     runtime: Arc<Runtime<DesktopEnv, AppModel>>,
@@ -300,6 +386,8 @@ pub fn start_event_loop(
 ) {
     tokio::spawn(async move {
         let mut first_render = true;
+        let pending_streaming_projection = Arc::new(Mutex::new(None::<StreamingProjection>));
+        let mut last_traffic_report: Option<(Instant, crate::torrent_traffic::TorrentTrafficReport)> = None;
         let mut children_mode_by_tab = std::collections::HashMap::new();
         let mut last_discord_enabled: Option<bool> = None;
         let mut last_profile_catalogs_fingerprint = None;
@@ -343,14 +431,8 @@ pub fn start_event_loop(
                     let lock_start = std::time::Instant::now();
                     let model = runtime.model().expect("model read failed");
                     let discord_enabled = model.ctx.profile.settings.discord_rpc_enabled;
-                    if last_discord_enabled != Some(discord_enabled) {
-                        last_discord_enabled = Some(discord_enabled);
-                        if discord_enabled {
-                            discord_rpc.connect().ok();
-                        } else {
-                            discord_rpc.disconnect().ok();
-                        }
-                    }
+                    let discord_changed = last_discord_enabled != Some(discord_enabled);
+                    last_discord_enabled = Some(discord_enabled);
                     #[cfg(debug_assertions)]
                     {
                         let lock_elapsed = lock_start.elapsed().as_millis();
@@ -469,12 +551,12 @@ pub fn start_event_loop(
                     let details_route_id = details_route
                         .as_ref()
                         .map(|(media_id, _presentation)| media_id.clone());
-                    let (details_is_in_library, details_is_watched, details_notifications_enabled) =
+                    let (details_is_in_library, details_is_watched) =
                         details_route_id
                             .as_deref()
                             .and_then(|id| model.ctx.library.items.get(id))
-                            .map(|item| (!item.removed, item.watched(), !item.state.no_notif))
-                            .unwrap_or((false, false, true));
+                            .map(|item| (!item.removed, item.watched()))
+                            .unwrap_or_default();
                     let details_projection_changed = if meta_details_changed {
                         details_route
                             .as_ref()
@@ -523,6 +605,7 @@ pub fn start_event_loop(
                         active_tab == 5 && fields.contains(&AppModelField::Ctx);
                     let search_sync_needed = (first_render || children_mode_changed
                         || fields.contains(&AppModelField::Search)
+                        || fields.contains(&AppModelField::LocalSearch)
                         || profile_catalogs_changed)
                         && active_tab == 6;
                     let local_search_sync_needed = fields.contains(&AppModelField::LocalSearch);
@@ -633,19 +716,19 @@ pub fn start_event_loop(
                                     file.name == statistics.stream_name
                                         && file.length == statistics.stream_len
                                 });
-                            Some((
-                                format_rate(statistics.download_speed),
-                                format_rate(statistics.upload_speed),
-                                format_bytes(statistics.uploaded),
-                                statistics.uploaded,
-                                i32::try_from(statistics.peers).unwrap_or(i32::MAX),
-                                if progress_known {
+                            Some(StreamingStats {
+                                download: format_rate(statistics.download_speed),
+                                upload: format_rate(statistics.upload_speed),
+                                uploaded: format_bytes(statistics.uploaded),
+                                uploaded_bytes: statistics.uploaded,
+                                peers: i32::try_from(statistics.peers).unwrap_or(i32::MAX),
+                                progress: if progress_known {
                                     (statistics.stream_progress * 100.0).clamp(0.0, 100.0) as f32
                                 } else {
                                     0.0
                                 },
                                 progress_known,
-                            ))
+                            })
                         })
                         .flatten();
                     let cast_devices = streaming_stats_sync_needed.then(|| {
@@ -732,6 +815,18 @@ pub fn start_event_loop(
                     drop(_clone_span);
                     // Drop the model guard before invoking event loop
                     drop(model);
+                    if discord_changed {
+                        if discord_enabled {
+                            let _ = discord_rpc.connect();
+                            if navigation.is_player_visible()
+                                && let Some(playback) = &native_playback_bridge
+                            {
+                                playback.refresh_discord_activity();
+                            }
+                        } else {
+                            let _ = discord_rpc.disconnect();
+                        }
+                    }
                     let calendar_refresh_started = calendar_context_refresh_needed
                         && models::calendar::ensure_loaded(&runtime);
                     if let (Some(playback), Some((player, streams, addon_names))) =
@@ -745,6 +840,50 @@ pub fn start_event_loop(
                             &ui_weak_clone,
                             &navigation,
                         );
+                    }
+                    if let Some((devices, devices_loading)) = cast_devices {
+                        // The file is updated by the streaming server every two seconds.
+                        // Read it outside the UI thread, after releasing the core model.
+                        let (read_at, traffic) = last_traffic_report.get_or_insert_with(|| {
+                            (Instant::now(), tokio::task::block_in_place(crate::torrent_traffic::load_report))
+                        });
+                        if read_at.elapsed() >= Duration::from_secs(2) {
+                            *traffic = tokio::task::block_in_place(crate::torrent_traffic::load_report);
+                            *read_at = Instant::now();
+                        }
+                        let projection = StreamingProjection {
+                            stats: streaming_stats,
+                            devices,
+                            devices_loading,
+                            traffic: traffic.clone(),
+                        };
+                        let enqueue = pending_streaming_projection
+                            .lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .replace(projection).is_none();
+                        if enqueue {
+                            let pending = pending_streaming_projection.clone();
+                            let ui = ui_weak_clone.clone();
+                            if slint::invoke_from_event_loop(move || {
+                                let projection = pending
+                                    .lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .take();
+                                if let (Some(projection), Some(ui)) = (projection, ui.upgrade()) {
+                                    projection.apply(&ui);
+                                }
+                            }).is_err() {
+                                break;
+                            }
+                        }
+                    }
+
+                    if !(auth_update.is_some() || event_modal.is_some() || board_sync_needed
+                        || discover_sync_needed || library_sync_needed || addons_sync_needed
+                        || addon_details_sync_needed || calendar_sync_needed || calendar_refresh_started
+                        || search_sync_needed || local_search_sync_needed || details_sync_needed
+                        || details_library_sync_needed || details_stream_sync_needed
+                        || settings_sync_needed || data_export_sync_needed)
+                    {
+                        continue;
                     }
                     let ui_weak_for_sync = ui_weak_clone.clone();
                     let runtime_for_sync = runtime.clone();
@@ -852,50 +991,6 @@ pub fn start_event_loop(
                                 ui.set_loading(false);
                             }
 
-                            if streaming_stats_sync_needed {
-                                let traffic = crate::torrent_traffic::load_report();
-                                if let Some((download, upload, uploaded, uploaded_bytes, peers, progress, progress_known)) = &streaming_stats
-                                {
-                                    ui.set_player_download_speed(download.as_str().into());
-                                    ui.set_player_upload_speed(upload.as_str().into());
-                                    ui.set_player_uploaded_bytes(uploaded.as_str().into());
-                                    ui.set_player_seeding_status(
-                                        crate::torrent_traffic::player_seeding_status(
-                                            &traffic,
-                                            true,
-                                            *uploaded_bytes,
-                                        )
-                                        .into(),
-                                    );
-                                    ui.set_player_peer_count(*peers);
-                                    ui.set_player_stream_progress(*progress);
-                                    ui.set_player_download_progress_known(*progress_known);
-                                } else {
-                                    ui.set_player_download_speed("".into());
-                                    ui.set_player_upload_speed("".into());
-                                    ui.set_player_uploaded_bytes("0 B".into());
-                                    ui.set_player_seeding_status(
-                                        crate::torrent_traffic::player_seeding_status(
-                                            &traffic, false, 0,
-                                        )
-                                        .into(),
-                                    );
-                                    ui.set_player_peer_count(0);
-                                    ui.set_player_stream_progress(0.0);
-                                    ui.set_player_download_progress_known(false);
-                                }
-                                ui.set_settings_streaming_upload_total(
-                                    crate::torrent_traffic::settings_status_label(&traffic).into(),
-                                );
-                                ui.set_settings_streaming_seeding(false);
-                                if let Some((devices, loading)) = cast_devices {
-                                    ui.set_player_cast_devices(slint::ModelRc::new(
-                                        slint::VecModel::from(devices),
-                                    ));
-                                    ui.set_player_cast_devices_loading(loading);
-                                }
-                            }
-
                             let details_patch_allowed =
                                 details_route_id.as_ref().is_some_and(|id| {
                                     navigation_for_sync.details_presentation(id).is_some()
@@ -904,7 +999,6 @@ pub fn start_event_loop(
                             if details_library_sync_needed && details_patch_allowed {
                                 ui.set_detail_is_in_library(details_is_in_library);
                                 ui.set_detail_is_watched(details_is_watched);
-                                ui.set_detail_notifications_enabled(details_notifications_enabled);
                                 ui.set_discover_preview_is_in_library(details_is_in_library);
                                 ui.set_discover_preview_is_watched(details_is_watched);
                             }
@@ -928,7 +1022,9 @@ pub fn start_event_loop(
                                 let links_changed = last_stream_fingerprint_clone
                                     .lock()
                                     .map(|last| *last != stream_selection_fingerprint)
-                                    .unwrap_or(true);
+                                    .unwrap_or(true)
+                                    || (ui.get_stream_links().row_count() == 0
+                                        && !stream_selection_views.is_empty());
                                 if links_changed {
                                     if let Ok(mut last) = last_stream_fingerprint_clone.lock() {
                                         *last = stream_selection_fingerprint;
@@ -944,6 +1040,7 @@ pub fn start_event_loop(
                                         runtime_for_sync.clone(),
                                         playback_selections_for_sync.clone(),
                                         ui_weak_for_sync.clone(),
+                                        navigation_for_sync.clone(),
                                     );
                                 }
                                 if let Some(loading_count) = detail_stream_loading_count {
@@ -1075,7 +1172,7 @@ pub fn start_event_loop(
                                     &ui,
                                     search,
                                     addons,
-                                    &ui_weak_for_sync,
+                                    &runtime_for_sync,
                                 );
                             }
 
@@ -1142,10 +1239,15 @@ pub fn start_event_loop(
 }
 
 fn handle_core_event(event: Event, ui_weak: &slint::Weak<MainWindow>) {
-    if let Event::Error { error, .. } = &event {
-        tracing::warn!("core error event received");
+    if let Event::Error { error, source } = &event {
+        tracing::warn!(?error, ?source, "core error event received");
         let ui_weak = ui_weak.clone();
-        let message = format!("{error:?}");
+        use stremio_core::models::ctx::CtxError;
+        let message = match error {
+            CtxError::API(error) => error.message.clone(),
+            CtxError::Env(error) => error.to_string(),
+            CtxError::Other(error) => error.message(),
+        };
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = ui_weak.upgrade() {
                 ui.set_error_message(message.into());

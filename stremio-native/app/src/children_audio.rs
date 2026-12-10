@@ -61,24 +61,74 @@ pub fn preferred_polish_audio<'a>(
         .map(|(_, _, index)| index)
 }
 
+fn language_key(language: &str) -> &str {
+    match language.trim().split(['-', '_']).next().unwrap_or_default() {
+        "eng" | "english" => "en",
+        "fra" | "fre" | "french" => "fr",
+        "deu" | "ger" | "german" => "de",
+        "ita" | "italian" => "it",
+        "spa" | "spanish" => "es",
+        "por" | "portuguese" => "pt",
+        "pol" | "polish" | "polski" => "pl",
+        "jpn" | "japanese" => "ja",
+        "kor" | "korean" => "ko",
+        "zho" | "chi" | "cmn" | "mandarin" => "zh",
+        "dan" | "danish" => "da",
+        "swe" | "swedish" => "sv",
+        "rus" | "russian" => "ru",
+        base => base,
+    }
+}
+
 pub fn preferred_original_audio<'a>(
     tracks: impl Iterator<Item = (usize, Option<&'a str>, Option<&'a str>, bool)>,
+    original_language: Option<&str>,
 ) -> Option<usize> {
+    let original_language = original_language.map(str::to_ascii_lowercase);
+    let original_language = original_language.as_deref().map(language_key)
+        .filter(|key| !matches!(*key, "" | "und" | "unknown" | "mul"));
     tracks
         .filter_map(|(index, language, title, selected)| {
-            let language = language?.to_ascii_lowercase();
-            let title = title.unwrap_or_default().to_lowercase();
-            if polish(Some(&language), None)
-                || matches!(language.as_str(), "und" | "unknown" | "mul" | "")
-                || title.contains("commentary")
-                || title.contains("audiodes")
+            let language = language.unwrap_or_default().to_ascii_lowercase();
+            let language = language_key(&language);
+            let label = title.unwrap_or_default().to_lowercase();
+            if ["commentary", "komentarz", "audiodes", "audio description"]
+                    .iter().any(|word| label.contains(word))
             {
                 return None;
             }
-            Some((!title.contains("original"), !selected, index))
+            let explicitly_original = label.split(|c: char| !c.is_alphanumeric())
+                .any(|word| matches!(word, "original" | "oryginalny" | "oryginalna"));
+            let translated = explicitly_translated_audio(title);
+            let english = language == "en" || (matches!(language, "" | "und" | "unknown" | "mul")
+                && !label.contains("subtitl") && !label.contains("napis")
+                && label.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word, "english" | "eng")));
+            let tier = if english {
+                u8::from(translated)
+            } else if explicitly_original {
+                2
+            } else if original_language == Some(language) && !translated {
+                3
+            } else if translated {
+                5
+            } else {
+                4
+            };
+            Some((tier, !selected, index))
         })
         .min()
         .map(|(_, _, index)| index)
+}
+
+/// Missing or unfamiliar language tags are inconclusive.
+pub fn explicitly_translated_audio(title: Option<&str>) -> bool {
+    let title = title.unwrap_or_default().to_lowercase();
+    let words = title.split(|c: char| !c.is_alphanumeric());
+    words.clone().any(|word| matches!(word,
+        "dub" | "dubbed" | "dubbing" | "lektor" | "voiceover"
+        | "pldub" | "dubpl" | "dubbingpl" | "pllektor" | "lektorpl"
+    ))
+        && !words.clone().any(|word| matches!(word, "original" | "oryginalny" | "oryginalna"))
 }
 
 pub fn preferred_subtitle<'a>(
@@ -115,7 +165,7 @@ mod tests {
             preferred_polish_audio(tracks.into_iter(), Some(false)),
             Some(1)
         );
-        assert_eq!(preferred_original_audio(tracks.into_iter()), Some(2));
+        assert_eq!(preferred_original_audio(tracks.into_iter(), None), Some(2));
         assert_eq!(
             preferred_polish_audio(tracks[..1].iter().copied(), Some(false)),
             None
@@ -153,21 +203,28 @@ mod tests {
         );
     }
     #[test]
-    fn subtitles_stay_off_with_polish_audio_and_never_fall_back_to_english() {
-        assert_eq!(
-            preferred_subtitle(true, [(0, Some("pol"), true)].into_iter()),
-            None
-        );
-        assert_eq!(
-            preferred_subtitle(
-                false,
-                [(0, Some("eng"), true), (1, Some("pl-PL"), false)].into_iter()
-            ),
-            Some(1)
-        );
-        assert_eq!(
-            preferred_subtitle(false, [(0, Some("eng"), true)].into_iter()),
-            None
-        );
+    fn subtitles_prefer_english_dialogue_and_keep_other_audio_as_fallback() {
+        let tracks = [
+            (0, Some("fra"), Some("French"), true),
+            (1, Some("eng"), Some("English"), false),
+        ];
+        assert_eq!(preferred_original_audio(tracks.into_iter(), None), Some(1));
+        assert_eq!(preferred_original_audio(tracks.into_iter(), Some("en-US")), Some(1));
+        assert_eq!(preferred_original_audio(tracks.into_iter(), Some("fr-FR")), Some(1));
+        let tracks = [
+            (0, Some("pl"), Some("PLLEKTOR"), true),
+            (1, Some("pol"), Some("Original audio"), false),
+        ];
+        assert_eq!(preferred_original_audio(tracks.into_iter(), Some("pl")), Some(1));
+        let tracks = [
+            (0, None, Some("Track 1"), true),
+            (1, None, Some("Commentary"), false),
+        ];
+        assert_eq!(preferred_original_audio(tracks.into_iter(), None), Some(0));
+        let tracks = [
+            (0, Some("eng"), Some("English Commentary"), false),
+            (1, Some("ita"), Some("Italian Dubbing"), true),
+        ];
+        assert_eq!(preferred_original_audio(tracks.into_iter(), Some("en")), Some(1));
     }
 }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.1
+
+- Strona główna ma przełącznik Filmy / Seriale: każda zakładka pokazuje tylko swój katalog.
+- Strona główna zaczyna się od rzędu „Oczekiwane tytuły”: ostatnie duże premiery, które już wyszły.
+- Na plakacie są tylko dwie oceny: IMDb i Rotten Tomatoes (pomidor), bez trzeciego źródła.
+- Klucz TheIntroDB z ustawień idzie do API v4 i zasila pomijanie czołówki, skrótu, napisów i zapowiedzi.
+- Okno startuje zmaksymalizowane, z paskiem zadań. Wyłączny pełny ekran włącza dopiero przycisk w prawym górnym rogu.
+- Pole wyszukiwania i przycisk treści dziecięcych są na jednej wysokości.
+
 ## 1.0.0 - Pajdflix MVP (przygotowanie wydania)
 
 - Odczyt i zapis cache polskich tytułów poza wątkiem UI; heartbeat i pomiary

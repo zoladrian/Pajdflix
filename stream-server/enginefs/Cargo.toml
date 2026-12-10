@@ -4,6 +4,7 @@ version = "0.1.8"
 edition = "2024"
 
 [dependencies]
+stream-ranking = { path = "../../stremio-native/stream-ranking" }
 librqbit = { version = "=8.1.1", default-features = false, features = ["rust-tls", "disable-upload"], optional = true }
 libtorrent-sys = { path = "../bindings/libtorrent-sys", optional = true }
 tokio = { version = "1.42.0", features = [
@@ -34,6 +35,12 @@ urlencoding = "2.1"
 bumpalo = { version = "3.19", features = ["collections"] }
 memmap2 = "0.9.9"
 parking_lot = "0.12.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [features]
 default = ["secure"]

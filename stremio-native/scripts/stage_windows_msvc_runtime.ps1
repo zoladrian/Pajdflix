@@ -28,22 +28,28 @@ function Find-CrtDirectory {
         if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root -PathType Container)) {
             continue
         }
-        Get-ChildItem -LiteralPath $root -Directory -Recurse -Filter "Microsoft.VC143.CRT" |
+        Get-ChildItem -LiteralPath $root -Directory -Recurse -Filter "Microsoft.VC*.CRT" |
             Where-Object { $_.Parent.Name -eq "x64" }
     }
 
     $selected = $candidates |
-        Sort-Object -Property @{ Expression = {
-            $runtime = Join-Path $_.FullName "vcruntime140.dll"
-            if (Test-Path -LiteralPath $runtime -PathType Leaf) {
-                return [version](Get-Item -LiteralPath $runtime).VersionInfo.FileVersion
+        Sort-Object -Property @{
+            Expression = {
+                $runtime = Join-Path $_.FullName "vcruntime140.dll"
+                if (Test-Path -LiteralPath $runtime -PathType Leaf) {
+                    return [version](Get-Item -LiteralPath $runtime).VersionInfo.FileVersion
+                }
+                return [version]"0.0"
             }
-            return [version]"0.0"
-        } } -Descending |
+            Descending = $true
+        }, @{
+            Expression = { if ($_.FullName -match '\\onecore\\') { 1 } else { 0 } }
+            Descending = $false
+        } |
         Select-Object -First 1
 
     if ($null -eq $selected) {
-        throw "Could not locate an x64 Microsoft.VC143.CRT redistributable directory. Install the Visual Studio 2022 C++ redistributables."
+        throw "Could not locate an x64 Microsoft.VC*.CRT redistributable directory. Install the Visual Studio C++ redistributables."
     }
     return $selected.FullName
 }

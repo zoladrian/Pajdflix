@@ -11,6 +11,7 @@ export component Slider inherits Rectangle {
     in property <float> maximum: 100;
     in property <float> step: 1;
     in property <bool> enabled: true;
+    in property <bool> controlled: false;
     in property <bool> audio-boost: false;
     in property <length> track-size: 0.4 * root.unit;
     in property <length> thumb-size: 1.2 * root.unit;
@@ -24,6 +25,7 @@ export component Slider inherits Rectangle {
     in property <brush> thumb-border-color: transparent;
     in property <length> thumb-border-width: 0px;
     out property <bool> has-focus: slider-focus.has-focus;
+    out property <bool> dragging: slider-area.pressed;
     callback changed(float);
     callback released(float);
     // Compatibility names for the web component's callback vocabulary.
@@ -84,7 +86,9 @@ export component Slider inherits Rectangle {
         }
         let next = max(root.minimum, min(root.maximum, candidate));
         if (next != root.value) {
-            root.value = next;
+            if (!root.controlled) {
+                root.value = next;
+            }
             root.changed(next);
             root.slid(next);
         }

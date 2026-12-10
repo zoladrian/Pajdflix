@@ -204,6 +204,7 @@ pub(crate) async fn protect(
     mut request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    crate::startup_ranges::http_request_stage(&request, "authorizing");
     let first = request.uri().path().split('/').nth(1).unwrap_or("");
     if ["rar", "zip", "7zip", "tar", "tgz", "nzb", "update"].contains(&first) {
         // Do not unpack unknown remote content or install upstream executables.
@@ -250,6 +251,7 @@ pub(crate) async fn protect(
                 .map_err(|_| StatusCode::BAD_REQUEST)?;
         }
     }
+    crate::startup_ranges::http_request_stage(&request, "authorized");
     let mut response = next.run(request).await;
     if (resource_url
         .as_ref()

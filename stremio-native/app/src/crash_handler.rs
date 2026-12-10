@@ -16,6 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(windows)]
+use std::{os::windows::io::OwnedHandle, sync::OnceLock};
+
 use anyhow::{Context as _, Result, anyhow, bail};
 use chrono::Utc;
 use minidumper::{Client, LoopAction, MinidumpBinary, Server, ServerHandler, SocketName};
@@ -26,6 +29,9 @@ const METADATA_MESSAGE_KIND: u32 = 1;
 const REPORTER_START_TIMEOUT: Duration = Duration::from_secs(5);
 const REPORTER_STOP_TIMEOUT: Duration = Duration::from_millis(250);
 const PARENT_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+static WATCHDOG_MONITOR: OnceLock<OwnedHandle> = OnceLock::new();
 
 #[derive(Debug, Eq, PartialEq)]
 struct ReporterArgs {
@@ -142,10 +148,36 @@ pub(crate) fn init_crash_handler(log_dir: &Path) -> Result<CrashReporter> {
         "out-of-process crash reporter initialized"
     );
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle as _;
+
+        // Keep a separate handle so the quit watchdog can stop this exact
+        // child even when the normal drop path is blocked.
+        match monitor.as_handle().try_clone_to_owned() {
+            Ok(handle) => {
+                let _ = WATCHDOG_MONITOR.set(handle);
+            }
+            Err(error) => tracing::warn!(%error, "failed to give the quit watchdog a reporter handle"),
+        }
+    }
+
     Ok(CrashReporter {
         handler: Some(handler),
         monitor,
     })
+}
+
+#[cfg(windows)]
+pub(crate) fn terminate_monitor_for_shutdown() {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::System::Threading::TerminateProcess;
+
+    if let Some(monitor) = WATCHDOG_MONITOR.get() {
+        // The handle belongs to this app's reporter, including if its PID
+        // changes hands later. Never wait on the reporter from the watchdog.
+        unsafe { TerminateProcess(monitor.as_raw_handle(), 0) };
+    }
 }
 
 fn reporter_args_from(args: impl IntoIterator<Item = OsString>) -> Result<Option<ReporterArgs>> {

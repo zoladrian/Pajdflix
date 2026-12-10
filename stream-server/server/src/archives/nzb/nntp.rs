@@ -1,6 +1,7 @@
 use anyhow::{Result, anyhow};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+#[cfg(not(target_os = "android"))]
 use tokio_native_tls::{TlsConnector, TlsStream};
 
 #[allow(dead_code)]
@@ -16,6 +17,7 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Connection for T {
 
 enum StreamType {
     Plain(TcpStream),
+    #[cfg(not(target_os = "android"))]
     Tls(Box<TlsStream<TcpStream>>),
 }
 
@@ -37,6 +39,7 @@ impl tokio::io::AsyncRead for NntpStream {
     ) -> Poll<std::io::Result<()>> {
         match &mut self.inner {
             StreamType::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            #[cfg(not(target_os = "android"))]
             StreamType::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
@@ -50,6 +53,7 @@ impl tokio::io::AsyncWrite for NntpStream {
     ) -> Poll<std::io::Result<usize>> {
         match &mut self.inner {
             StreamType::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            #[cfg(not(target_os = "android"))]
             StreamType::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
@@ -57,6 +61,7 @@ impl tokio::io::AsyncWrite for NntpStream {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match &mut self.inner {
             StreamType::Plain(s) => Pin::new(s).poll_flush(cx),
+            #[cfg(not(target_os = "android"))]
             StreamType::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
@@ -64,6 +69,7 @@ impl tokio::io::AsyncWrite for NntpStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match &mut self.inner {
             StreamType::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            #[cfg(not(target_os = "android"))]
             StreamType::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
@@ -81,13 +87,19 @@ impl Client {
         let tcp = TcpStream::connect(&addr).await?;
 
         let stream = if ssl {
-            let connector = native_tls::TlsConnector::builder().build()?;
-            let connector = TlsConnector::from(connector);
-            // Verify domain? usually yes, but legacy app might not strict check.
-            // Using host as domain.
-            let tls_stream = connector.connect(host, tcp).await?;
-            NntpStream {
-                inner: StreamType::Tls(Box::new(tls_stream)),
+            #[cfg(target_os = "android")]
+            {
+                let _ = (host, tcp);
+                return Err(anyhow!("NNTP TLS is unavailable on Android"));
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let connector = native_tls::TlsConnector::builder().build()?;
+                let connector = TlsConnector::from(connector);
+                let tls_stream = connector.connect(host, tcp).await?;
+                NntpStream {
+                    inner: StreamType::Tls(Box::new(tls_stream)),
+                }
             }
         } else {
             NntpStream {

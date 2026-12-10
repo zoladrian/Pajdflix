@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/pajdflix_launcher_background" />
+    <item>
+        <inset android:insetLeft="22%" android:insetRight="22%" android:insetTop="14%" android:insetBottom="14%">
+            <bitmap android:src="@drawable/pajdflix_mark" android:gravity="fill" android:filter="true" />
+        </inset>
+    </item>
+</layer-list>

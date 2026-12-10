@@ -8,23 +8,41 @@ use crate::{AppModel, MainWindow, NavigationController};
 use crate::{BoardSection, MediaCardItem};
 use core_env::DesktopEnv;
 use slint::{ComponentHandle, Model};
+use std::cmp::Reverse;
 use std::sync::{Arc, Mutex, OnceLock};
 
 static SECTION_FINGERPRINTS: OnceLock<Mutex<Vec<SyncFingerprint>>> = OnceLock::new();
 use stremio_core::{
     models::{
-        catalogs_with_extra::CatalogsWithExtra, continue_watching_preview::ContinueWatchingPreview,
+        catalogs_with_extra::{Catalog, CatalogsWithExtra},
+        common::Loadable,
+        continue_watching_preview::ContinueWatchingPreview,
     },
     runtime::{
         Runtime, RuntimeAction,
         msg::{Action, ActionCtx, ActionLoad},
     },
-    types::addon::Descriptor,
     types::streams::StreamsItemKey,
+    types::{addon::Descriptor, resource::MetaItemPreview},
 };
 use url::Url;
 
 static LAST_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
+const FEATURED_SERIES_CATALOG: usize = 4;
+const FEATURED_MOVIES_CATALOG: usize = 14;
+
+pub fn clear_sync_state() {
+    if let Some(lock) = LAST_SYNC_STATE.get() {
+        *lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+    if let Some(lock) = SECTION_FINGERPRINTS.get() {
+        lock.lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
 
 pub fn setup(
     ui: &MainWindow,
@@ -34,10 +52,18 @@ pub fn setup(
     let ui_weak = ui.as_weak();
     let catalog_loader = spawn_catalog_visibility_loader(runtime, CatalogScope::Board);
 
-    ui.on_board_catalog_visible(move |index| match index {
-        0..=3 => queue_visible_catalog(&catalog_loader, 0),
-        4 => queue_visible_catalog(&catalog_loader, 1),
-        _ => {}
+    ui.on_board_catalog_visible(move |index| {
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        match index {
+            // Genre rows share the same provider pool as the preview for their type.
+            0 | 1 | 3 | 5..=7 | FEATURED_MOVIES_CATALOG => {
+                queue_visible_catalog(&catalog_loader, 0)
+            }
+            FEATURED_SERIES_CATALOG | 8..=13 => queue_visible_catalog(&catalog_loader, 1),
+            _ => {}
+        }
     });
 
     ui.on_board_item_selected({
@@ -47,6 +73,10 @@ pub fn setup(
         move |id, media_type, video_id| {
             let id = id.to_string();
             if let Some(ui) = ui_weak.upgrade() {
+                if media_type.as_str() == "series" && !video_id.is_empty() {
+                    super::details::open_episode_details(&ui, &runtime, &navigation, &id, video_id.as_str());
+                    return;
+                }
                 open_details_route(&ui, &runtime, &navigation, &id);
             }
             let media_type = media_type.to_string();
@@ -90,17 +120,34 @@ pub fn setup(
                 return;
             };
             let request = runtime.model().ok().and_then(|model| {
-                if let Some((genre, _)) = crate::home_catalogs::movie_genres().get(catalog_index) {
+                if catalog_index == crate::home_catalogs::PREMIERES_CATALOG {
+                    Some(crate::home_catalogs::premiere_request(
+                        &model.ctx.profile.addons,
+                        crate::config::with_config(|config| config.children_recommendations),
+                    ))
+                } else if let Some((genre, _)) = genre_for_see_all(catalog_index) {
                     Some(crate::home_catalogs::fallback_request(
                         "movie",
-                        Some(genre),
+                        Some(genre.as_str()),
                         &model.ctx.profile.addons,
                     ))
-                } else if catalog_index == 4 {
+                } else if let Some((genre, _)) = series_genre_for_see_all(catalog_index) {
+                    let mut request = crate::home_catalogs::fallback_request(
+                        "series",
+                        Some(genre.as_str()),
+                        &model.ctx.profile.addons,
+                    );
+                    request.path.id = "imdbRating".into();
+                    Some(request)
+                } else if matches!(
+                    catalog_index,
+                    FEATURED_MOVIES_CATALOG | FEATURED_SERIES_CATALOG
+                ) {
+                    let pool_index = usize::from(catalog_index == FEATURED_SERIES_CATALOG);
                     model
                         .board
                         .catalogs
-                        .get(1)
+                        .get(pool_index)
                         .and_then(|catalog| catalog.first())
                         .map(|page| page.request.clone())
                 } else {
@@ -111,6 +158,11 @@ pub fn setup(
                 tracing::warn!(catalog_index, "cannot navigate to a missing Board catalog");
                 return;
             };
+            if let Some(ui) = ui_weak.upgrade() {
+                super::discover::clear_sync_state();
+                ui.set_discover_has_next_page(false);
+                ui.set_discover_scroll_y(0.0);
+            }
             runtime.dispatch(RuntimeAction {
                 field: None,
                 action: Action::Load(ActionLoad::CatalogWithFilters(Some(
@@ -127,7 +179,7 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         let navigation = navigation.clone();
-        move |id| {
+        move |id, clicked_video_id| {
             let id = id.to_string();
             // Extract needed data while holding the model read lock, then drop
             // the lock before dispatching (which acquires a write lock).
@@ -138,21 +190,15 @@ pub fn setup(
                     .iter()
                     .find(|i| i.library_item.id == id)
                     .map(|item| {
-                        let video_id = library_details_video_id(
-                            item.library_item.state.video_id.as_deref(),
-                            item.library_item.state.time_offset,
-                            item.library_item.behavior_hints.default_video_id.as_deref(),
-                            false,
-                        );
-                        let saved_stream = item
-                            .library_item
-                            .state
-                            .video_id
-                            .as_ref()
-                            .and_then(|video_id| {
+                        let video_id = if clicked_video_id.is_empty() {
+                            item.library_item.state.video_id.as_deref()
+                        } else {
+                            Some(clicked_video_id.as_str())
+                        };
+                        let saved_stream = video_id.and_then(|video_id| {
                                 model.ctx.streams.items.get(&StreamsItemKey {
                                     meta_id: item.library_item.id.clone(),
-                                    video_id: video_id.clone(),
+                                    video_id: video_id.to_owned(),
                                 })
                             })
                             .cloned();
@@ -175,11 +221,17 @@ pub fn setup(
                 }
                 return;
             }
-            if let Some((media_type, video_id, _saved_stream)) = play_info {
-                load_meta_details_for_video(&runtime, id.clone(), Some(media_type), video_id);
-            }
             if let Some(ui) = ui_weak.upgrade() {
-                open_details_route(&ui, &runtime, &navigation, &id);
+                if let Some((media_type, Some(video_id), _)) = play_info.as_ref()
+                    && media_type == "series"
+                {
+                    super::details::open_episode_details(&ui, &runtime, &navigation, &id, video_id);
+                } else {
+                    if let Some((media_type, video_id, _)) = play_info {
+                        load_meta_details_for_video(&runtime, id.clone(), Some(media_type), video_id);
+                    }
+                    open_details_route(&ui, &runtime, &navigation, &id);
+                }
             }
         }
     });
@@ -253,8 +305,22 @@ pub fn sync(
         ui.set_board_show_server_warning(show_warning);
     }
 
+    let children = crate::config::with_config(|c| c.children_recommendations);
+    let movie_genres = crate::home_catalogs::movie_genres();
+    let series_genres = if children {
+        Vec::new()
+    } else {
+        crate::home_catalogs::series_genres()
+    };
     let mut fingerprint = Fingerprint::new();
-    fingerprint.bool(crate::config::with_config(|c| c.children_recommendations));
+    fingerprint.bool(children);
+    for (genre, _) in &movie_genres {
+        fingerprint.str(genre);
+    }
+    fingerprint.str("|series");
+    for (genre, _) in &series_genres {
+        fingerprint.str(genre);
+    }
     for item in &continue_watching.items {
         let library_item = &item.library_item;
         fingerprint.str(&library_item.id);
@@ -263,6 +329,7 @@ pub fn sync(
         fingerprint.optional_str(library_item.behavior_hints.default_video_id.as_deref());
         fingerprint.str(&library_item.name);
         fingerprint.optional_str(library_item.poster.as_ref().map(Url::as_str));
+        fingerprint.u64(library_item.mtime.timestamp_millis() as u64);
         fingerprint.u64(library_item.progress().to_bits());
         fingerprint.usize(item.notifications);
     }
@@ -278,7 +345,7 @@ pub fn sync(
     // Every movie in the shared pool can enter one of the ranked genre rows.
     // The generic projection fingerprints only the first ten source items.
     for page in board.catalogs.iter().flatten() {
-        if let Some(stremio_core::models::common::Loadable::Ready(items)) = &page.content {
+        if let Some(Loadable::Ready(items)) = &page.content {
             for item in items {
                 fingerprint.str(&item.id);
                 fingerprint.str(&item.name);
@@ -313,9 +380,13 @@ pub fn sync(
             .unwrap_or_default();
         let children_ids = crate::home_catalogs::known_children_ids(board);
         let mut items = Vec::with_capacity(continue_watching.items.len());
-        for item in &continue_watching.items {
-            if crate::config::with_config(|config| config.children_recommendations) && !children_ids.contains(&item.library_item.id) { continue; }
+        let mut recent: Vec<_> = continue_watching.items.iter().collect();
+        recent.sort_by_key(|item| Reverse(item.library_item.mtime));
+        for item in recent {
             let library_item = &item.library_item;
+            if children && !children_ids.contains(&library_item.id) {
+                continue;
+            }
             if !matches!(library_item.r#type.as_str(), "movie" | "series")
                 || ["kitsu:", "mal:", "anilist:"]
                     .iter()
@@ -324,17 +395,16 @@ pub fn sync(
                 continue;
             }
             let prog = library_item.progress();
+            let video_id = library_details_video_id(
+                library_item.state.video_id.as_deref(),
+                library_item.state.time_offset,
+                library_item.behavior_hints.default_video_id.as_deref(),
+                false,
+            );
             items.push(MediaCardItem {
                 id: library_item.id.as_str().into(),
                 media_type: library_item.r#type.as_str().into(),
-                video_id: library_details_video_id(
-                    library_item.state.video_id.as_deref(),
-                    library_item.state.time_offset,
-                    library_item.behavior_hints.default_video_id.as_deref(),
-                    false,
-                )
-                .unwrap_or_default()
-                .into(),
+                video_id: video_id.unwrap_or_default().into(),
                 title: crate::localized_titles::display(&library_item.id, &library_item.name)
                     .into(),
                 poster_url: library_item
@@ -345,18 +415,18 @@ pub fn sync(
                     .into(),
                 poster: crate::image_cache::get_cached_image(&library_item.poster),
                 description: library_item.r#type.as_str().into(),
+                imdb_rating: "".into(),
+                rt_rating: "".into(),
+                metacritic_rating: "".into(),
                 show_checkmark: false,
                 show_progress: prog > 0.0,
                 progress_value: (prog / 100.0).clamp(0.0, 1.0) as f32,
                 new_videos: i32::try_from(item.notifications.min(99)).unwrap_or(99),
-                can_play: library_item
-                    .state
-                    .video_id
-                    .as_ref()
+                can_play: video_id.or(library_item.state.video_id.as_deref())
                     .is_some_and(|video_id| {
                         saved_stream_keys.contains(&StreamsItemKey {
                             meta_id: library_item.id.clone(),
-                            video_id: video_id.clone(),
+                            video_id: video_id.to_owned(),
                         })
                     }),
             });
@@ -371,53 +441,87 @@ pub fn sync(
     // 2. Sync Board Sections
     let board_sections = {
         let _span = tracing::info_span!("sync_board_sections").entered();
-        let mut board_sections = Vec::with_capacity(6);
-        if let Some(pool) = board.catalogs.first() {
-            for (index, (genre, title)) in crate::home_catalogs::movie_genres().iter().enumerate() {
-                let mut catalog = pool.clone();
-                for page in &mut catalog {
-                    if let Some(stremio_core::models::common::Loadable::Ready(items)) =
-                        &mut page.content
-                    {
-                        *items = crate::home_catalogs::ranked_genre(items, genre);
-                    }
-                }
-                if let Some(mut section) = project_catalog_section(index, &catalog, title) {
-                    section.title = (*title).into();
-                    board_sections.push(section);
-                }
-            }
-        }
-        if let Some(catalog) = board.catalogs.get(1) {
-            let mut catalog = catalog.clone();
-            for page in &mut catalog {
-                if let Some(stremio_core::models::common::Loadable::Ready(items)) =
-                    &mut page.content
-                {
-                    // Keep the provider's current popularity order for series.
-                    items.retain(|item| crate::home_catalogs::recommendable(item, "series"));
-                }
-            }
-            let title = if crate::config::with_config(|c| c.children_recommendations) { "Seriale dla dzieci i rodziny" } else { "Seriale popularne teraz" };
-            if let Some(mut section) = project_catalog_section(4, &catalog, title) {
-                section.title = title.into();
-                board_sections.push(section);
-            }
-        }
-        // The requested movie genres and trending series lead the page.
+        let mut board_sections = Vec::with_capacity(16);
         if has_continue_watching {
             board_sections.push(BoardSection {
-                title: "Continue watching".into(),
-                r_type: "".into(),
-                catalog_id: "".into(),
-                addon_base: "".into(),
                 catalog_index: -1,
-                loading: false,
-                error_message: "".into(),
                 items: continue_watching_model,
                 is_continue_watching: true,
                 poster_shape: "poster".into(),
+                ..Default::default()
             });
+        }
+        let movie_pool = board.catalogs.first();
+        let series_pool = board.catalogs.get(1);
+        for (pool, index, kind, title) in [
+            (movie_pool, FEATURED_MOVIES_CATALOG, "movie", "Filmy"),
+            (series_pool, FEATURED_SERIES_CATALOG, "series", "Seriale"),
+        ] {
+            if let Some(pool) = pool {
+                let section = project_home_catalog(pool, index, title, |items| {
+                    items.retain(|item| crate::home_catalogs::recommendable(item, kind));
+                })
+                .unwrap_or_else(|| BoardSection {
+                    title: title.into(),
+                    catalog_index: index as i32,
+                    error_message: "Brak propozycji.".into(),
+                    ..Default::default()
+                });
+                board_sections.push(section);
+            }
+        }
+        if let Some(section) = board
+            .catalogs
+            .get(crate::home_catalogs::PREMIERES_CATALOG)
+            .and_then(|pool| {
+                project_home_catalog(
+                    pool,
+                    crate::home_catalogs::PREMIERES_CATALOG,
+                    crate::home_catalogs::PREMIERES_TITLE,
+                    |items| *items = crate::home_catalogs::recent_premieres(items),
+                )
+            })
+        {
+            board_sections.push(section);
+        }
+        for (pool, kind, group_title, genres, see_all_index) in [
+            (
+                movie_pool,
+                "movie",
+                "Filmy według gatunku",
+                movie_genres,
+                genre_see_all_index as fn(usize) -> usize,
+            ),
+            (
+                series_pool,
+                "series",
+                "Seriale według gatunku",
+                series_genres,
+                series_genre_see_all_index,
+            ),
+        ] {
+            let Some(pool) = pool else { continue };
+            if pool
+                .first()
+                .is_some_and(|page| matches!(&page.content, Some(Loadable::Err(_))))
+            {
+                continue;
+            }
+            let mut first = true;
+            for (slot, (genre, title)) in genres.iter().enumerate() {
+                if let Some(mut section) =
+                    project_home_catalog(pool, see_all_index(slot), title, |items| {
+                        *items = crate::home_catalogs::ranked_titles(items, kind, genre);
+                    })
+                {
+                    section.genre_row = true;
+                    if first {
+                        section.group_title = group_title.into();
+                        first = false;
+                    }
+                    board_sections.push(section);
+                }
+            }
         }
         board_sections
     };
@@ -453,24 +557,113 @@ pub fn sync(
         ui.set_board_sections(slint::ModelRc::new(sections_model));
     }
     crate::localized_titles::hydrate_visible(ui, addons);
+    crate::ratings::enrich_board_posters(ui.as_weak());
+}
+
+fn project_home_catalog(
+    pool: &Catalog<MetaItemPreview>,
+    index: usize,
+    title: &str,
+    mut prepare: impl FnMut(&mut Vec<MetaItemPreview>),
+) -> Option<BoardSection> {
+    let mut catalog = pool.clone();
+    for page in &mut catalog {
+        if let Some(Loadable::Ready(items)) = &mut page.content {
+            prepare(items);
+        }
+    }
+    let mut section = project_catalog_section(index, &catalog, title)?;
+    section.title = title.into();
+    Some(section)
+}
+
+fn genre_see_all_index(slot: usize) -> usize {
+    const RESERVED: [usize; 4] = [0, 1, 3, 6];
+    if let Some(index) = RESERVED.get(slot) {
+        return *index;
+    }
+    let mut left = slot - RESERVED.len();
+    let mut candidate = 5;
+    loop {
+        if candidate != 2 && candidate != 4 && !RESERVED.contains(&candidate) {
+            if left == 0 {
+                return candidate;
+            }
+            left -= 1;
+        }
+        candidate += 1;
+    }
+}
+
+fn genre_for_see_all(catalog_index: usize) -> Option<(String, String)> {
+    crate::home_catalogs::movie_genres()
+        .into_iter()
+        .enumerate()
+        .find(|(slot, _)| genre_see_all_index(*slot) == catalog_index)
+        .map(|(_, (id, title))| (id.to_owned(), title))
+}
+
+fn series_genre_see_all_index(slot: usize) -> usize {
+    // Premieres use catalog 2. The untouched popular-series row uses 4.
+    // Movie genre slots use 0, 1, 3, 5, 6 and 7, so series genres start at 8.
+    8 + slot
+}
+
+fn series_genre_for_see_all(catalog_index: usize) -> Option<(String, String)> {
+    if crate::config::with_config(|config| config.children_recommendations) {
+        return None;
+    }
+    crate::home_catalogs::series_genres()
+        .into_iter()
+        .enumerate()
+        .find(|(slot, _)| series_genre_see_all_index(*slot) == catalog_index)
+        .map(|(_, (id, title))| (id.to_owned(), title))
+}
+
+#[cfg(test)]
+mod see_all_tests {
+    use super::{
+        FEATURED_MOVIES_CATALOG, FEATURED_SERIES_CATALOG, genre_see_all_index,
+        series_genre_see_all_index,
+    };
+
+    #[test]
+    fn see_all_indexes_skip_featured_rows_and_premieres_and_stay_unique() {
+        let movies: Vec<_> = (0..6).map(genre_see_all_index).collect();
+        let series: Vec<_> = (0..6).map(series_genre_see_all_index).collect();
+        assert_eq!(&movies[..4], &[0, 1, 3, 6]);
+        assert!(!movies.contains(&2) && !series.contains(&2));
+        let mut all = movies;
+        all.extend(series);
+        all.extend([FEATURED_MOVIES_CATALOG, FEATURED_SERIES_CATALOG]);
+        let mut unique = all.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), all.len());
+    }
 }
 
 fn section_data_fingerprint(section: &BoardSection) -> SyncFingerprint {
     let mut fp = Fingerprint::new();
     fp.str(section.title.as_str());
+    fp.u64(section.catalog_index as u64);
     fp.bool(section.loading);
     fp.str(section.error_message.as_str());
     fp.bool(section.is_continue_watching);
     fp.str(section.poster_shape.as_str());
+    fp.bool(section.genre_row);
+    fp.str(section.group_title.as_str());
     let items = &section.items;
     fp.usize(items.row_count());
     for i in 0..items.row_count() {
         if let Some(item) = items.row_data(i) {
             fp.str(item.id.as_str());
             fp.str(item.media_type.as_str());
+            fp.str(item.video_id.as_str());
             fp.str(item.title.as_str());
             fp.str(item.poster_url.as_str());
             fp.bool(item.show_progress);
+            fp.u64(u64::from(item.progress_value.to_bits()));
             fp.usize(item.new_videos.max(0) as usize);
         }
     }

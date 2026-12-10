@@ -1,12 +1,14 @@
-use discord_rich_presence::{DiscordIpc, DiscordIpcClient, activity};
-use std::{
-    sync::mpsc::{self, RecvTimeoutError, Sender},
-    time::{Duration, Instant},
-};
+mod ipc;
+
+use discord_rich_presence::activity;
+use ipc::{Connection, Error};
+use std::time::Duration;
+use tokio::{sync::mpsc, time::Instant};
 
 const DISCORD_APP_ID: &str = "1452620752263319665";
 const INITIAL_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const ACTIVITY_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 struct ActivityState {
@@ -17,6 +19,35 @@ struct ActivityState {
     end_timestamp: Option<i64>,
 }
 
+impl ActivityState {
+    fn payload(&self, include_artwork: bool) -> activity::Activity<'_> {
+        let details = self.details.trim();
+        let details = &details[..details.floor_char_boundary(128)];
+        let mut payload = activity::Activity::new()
+            .activity_type(activity::ActivityType::Watching)
+            .status_display_type(activity::StatusDisplayType::Details)
+            .state(&self.state)
+            .details(details);
+        if let Some(image) = self.large_image.as_deref().filter(|_| include_artwork) {
+            payload = payload.assets(
+                activity::Assets::new()
+                    .large_image(image)
+                    .large_text("Pajdflix"),
+            );
+        }
+        let timestamps = match (self.start_timestamp, self.end_timestamp) {
+            (Some(start), Some(end)) => Some(activity::Timestamps::new().start(start).end(end)),
+            (Some(start), None) => Some(activity::Timestamps::new().start(start)),
+            (None, Some(end)) => Some(activity::Timestamps::new().end(end)),
+            (None, None) => None,
+        };
+        if let Some(timestamps) = timestamps {
+            payload = payload.timestamps(timestamps);
+        }
+        payload
+    }
+}
+
 enum DiscordCommand {
     Connect,
     Disconnect,
@@ -25,11 +56,14 @@ enum DiscordCommand {
 }
 
 struct DiscordWorker {
-    client: Option<DiscordIpcClient>,
+    client: Option<Connection>,
     enabled: bool,
     desired_activity: Option<ActivityState>,
     next_retry_at: Instant,
     retry_delay: Duration,
+    next_refresh_at: Instant,
+    artwork_accepted: bool,
+    activity_confirmed: bool,
 }
 
 impl DiscordWorker {
@@ -40,10 +74,13 @@ impl DiscordWorker {
             desired_activity: None,
             next_retry_at: Instant::now(),
             retry_delay: INITIAL_RETRY_DELAY,
+            next_refresh_at: Instant::now(),
+            artwork_accepted: true,
+            activity_confirmed: false,
         }
     }
 
-    fn handle(&mut self, command: DiscordCommand) {
+    async fn handle(&mut self, command: DiscordCommand) {
         match command {
             DiscordCommand::Connect => {
                 let was_enabled = self.enabled;
@@ -51,55 +88,55 @@ impl DiscordWorker {
                 if !was_enabled {
                     self.next_retry_at = Instant::now();
                 }
-                self.connect_if_due(!was_enabled);
+                self.connect_if_due().await;
             }
             DiscordCommand::Disconnect => self.disconnect(),
-            DiscordCommand::SetActivity(activity) => {
+            DiscordCommand::SetActivity(activity) if self.enabled => {
                 self.desired_activity = Some(activity.clone());
                 if self.client.is_some() {
-                    self.publish_activity(&activity);
+                    self.publish_activity(&activity).await;
                 } else {
-                    // A media, pause, or resume transition is also a reconnect
-                    // opportunity. The deadline prevents rapid state bursts from
-                    // hammering Discord's IPC endpoint.
-                    self.connect_if_due(false);
+                    self.connect_if_due().await;
                 }
             }
+            DiscordCommand::SetActivity(_) => {}
             DiscordCommand::ClearActivity => {
                 self.desired_activity = None;
+                self.activity_confirmed = false;
                 let Some(current_client) = self.client.as_mut() else {
                     return;
                 };
-                if let Err(error) = current_client.clear_activity() {
-                    tracing::error!(%error, "Discord RPC clear activity failed");
+                if let Err(error) = current_client.set_activity(None).await {
+                    tracing::warn!(%error, "Discord RPC clear activity failed");
                     self.mark_connection_lost();
                 }
             }
         }
     }
 
-    fn retry_wait(&self) -> Option<Duration> {
-        (self.enabled && self.client.is_none())
-            .then(|| self.next_retry_at.saturating_duration_since(Instant::now()))
+    fn deadline(&self) -> Option<Instant> {
+        if !self.enabled {
+            None
+        } else if self.client.is_none() {
+            Some(self.next_retry_at)
+        } else {
+            self.desired_activity.as_ref().map(|_| self.next_refresh_at)
+        }
     }
 
-    fn connect_if_due(&mut self, force: bool) {
-        if !self.enabled || self.client.is_some() {
-            return;
-        }
-        if !force && Instant::now() < self.next_retry_at {
+    async fn connect_if_due(&mut self) {
+        if !self.enabled || self.client.is_some() || Instant::now() < self.next_retry_at {
             return;
         }
 
-        let mut next_client = DiscordIpcClient::new(DISCORD_APP_ID);
-        match next_client.connect() {
-            Ok(()) => {
+        match Connection::open(DISCORD_APP_ID).await {
+            Ok(client) => {
                 tracing::info!("Discord RPC connected successfully");
-                self.client = Some(next_client);
+                self.client = Some(client);
                 self.retry_delay = INITIAL_RETRY_DELAY;
-                self.next_retry_at = Instant::now();
+                self.artwork_accepted = true;
                 if let Some(activity) = self.desired_activity.clone() {
-                    self.publish_activity(&activity);
+                    self.publish_activity(&activity).await;
                 }
             }
             Err(error) => {
@@ -113,43 +150,43 @@ impl DiscordWorker {
         }
     }
 
-    fn publish_activity(&mut self, activity_state: &ActivityState) {
+    async fn publish_activity(&mut self, activity_state: &ActivityState) {
         let Some(current_client) = self.client.as_mut() else {
             return;
         };
 
-        let mut payload = activity::Activity::new()
-            .activity_type(activity::ActivityType::Watching)
-            .state(&activity_state.state)
-            .details(&activity_state.details);
-        payload = payload.assets(
-            activity::Assets::new()
-                .large_image(
-                    activity_state
-                        .large_image
-                        .as_deref()
-                        .unwrap_or("stremio_logo"),
-                )
-                .large_text("Pajdflix"),
-        );
-
-        let timestamps = match (activity_state.start_timestamp, activity_state.end_timestamp) {
-            (Some(start), Some(end)) => Some(activity::Timestamps::new().start(start).end(end)),
-            (Some(start), None) => Some(activity::Timestamps::new().start(start)),
-            (None, Some(end)) => Some(activity::Timestamps::new().end(end)),
-            (None, None) => None,
-        };
-        if let Some(timestamps) = timestamps {
-            payload = payload.timestamps(timestamps);
+        let with_artwork = self.artwork_accepted && activity_state.large_image.is_some();
+        let mut result = current_client
+            .set_activity(Some(&activity_state.payload(with_artwork)))
+            .await;
+        if with_artwork && matches!(result, Err(Error::Rejected(_))) {
+            result = current_client
+                .set_activity(Some(&activity_state.payload(false)))
+                .await;
+            if result.is_ok() {
+                self.artwork_accepted = false;
+            }
         }
-
-        if let Err(error) = current_client.set_activity(payload) {
-            tracing::error!(%error, "Discord RPC set activity failed");
-            self.mark_connection_lost();
+        self.next_refresh_at = Instant::now() + ACTIVITY_REFRESH_INTERVAL;
+        match result {
+            Ok(()) => {
+                if !self.activity_confirmed {
+                    tracing::info!("Discord RPC activity acknowledged");
+                    self.activity_confirmed = true;
+                }
+            }
+            Err(error @ Error::Rejected(_)) => {
+                tracing::warn!(%error, "Discord RPC activity was rejected")
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Discord RPC set activity failed");
+                self.mark_connection_lost();
+            }
         }
     }
 
     fn mark_connection_lost(&mut self) {
+        self.activity_confirmed = false;
         self.client = None;
         self.schedule_retry();
     }
@@ -163,20 +200,18 @@ impl DiscordWorker {
 
     fn disconnect(&mut self) {
         self.enabled = false;
+        self.activity_confirmed = false;
         self.desired_activity = None;
         self.retry_delay = INITIAL_RETRY_DELAY;
         self.next_retry_at = Instant::now();
-        if let Some(mut current_client) = self.client.take() {
+        if self.client.take().is_some() {
             tracing::info!("Discord RPC disconnecting");
-            if let Err(error) = current_client.close() {
-                tracing::error!(%error, "Discord RPC disconnect failed");
-            }
         }
     }
 }
 
 pub struct DiscordRpc {
-    commands: Sender<DiscordCommand>,
+    commands: mpsc::UnboundedSender<DiscordCommand>,
 }
 
 impl Default for DiscordRpc {
@@ -187,26 +222,25 @@ impl Default for DiscordRpc {
 
 impl DiscordRpc {
     pub fn new() -> Self {
-        let (commands, receiver) = mpsc::channel();
-
-        std::thread::spawn(move || {
+        let (commands, mut receiver) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
             let mut worker = DiscordWorker::new();
             loop {
-                let command = match worker.retry_wait() {
-                    Some(wait) => match receiver.recv_timeout(wait) {
-                        Ok(command) => Some(command),
-                        Err(RecvTimeoutError::Timeout) => None,
-                        Err(RecvTimeoutError::Disconnected) => break,
+                let deadline = worker.deadline();
+                tokio::select! {
+                    biased;
+                    command = receiver.recv() => match command {
+                        Some(command) => worker.handle(command).await,
+                        None => break,
                     },
-                    None => match receiver.recv() {
-                        Ok(command) => Some(command),
-                        Err(_) => break,
-                    },
-                };
-                if let Some(command) = command {
-                    worker.handle(command);
+                    () = wait_until(deadline) => {
+                        if worker.client.is_none() {
+                            worker.connect_if_due().await;
+                        } else if let Some(activity) = worker.desired_activity.clone() {
+                            worker.publish_activity(&activity).await;
+                        }
+                    }
                 }
-                worker.connect_if_due(false);
             }
             worker.disconnect();
         });
@@ -247,5 +281,13 @@ impl DiscordRpc {
         self.commands
             .send(command)
             .map_err(|e| format!("Failed to send Discord command: {e}"))
+    }
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline).await;
+    } else {
+        std::future::pending().await
     }
 }

@@ -17,6 +17,8 @@ export struct BoardSection {
     items: [MediaCardItem],
     is-continue-watching: bool,
     poster-shape: string,
+    genre-row: bool,
+    group-title: string,
 }
 
 component StreamingServerWarning inherits Rectangle {
@@ -98,7 +100,7 @@ export component BoardPage inherits Rectangle {
     callback hover-preview-requested(string, string, length, length, length, length);
     callback hover-preview-dismissed();
     callback item-selected(string, string, string);
-    callback play-clicked(string);
+    callback play-clicked(string, string);
     callback remove-continue-watching(string);
     callback see-all-continue-watching;
     callback see-all-clicked(int);
@@ -116,7 +118,9 @@ export component BoardPage inherits Rectangle {
 
     if (root.loading && root.sections.length == 0) : ListView {
         x: root.unit;
+        y: 0px;
         width: max(0px, root.width - 2 * root.unit);
+        height: root.height;
         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
         for _catalog in [0, 1, 2] : MetaRowPlaceholder {
@@ -128,6 +132,7 @@ export component BoardPage inherits Rectangle {
 
     if (!root.loading && root.sections.length == 0) : EmptyState {
         x: root.unit;
+        y: 0px;
         width: max(0px, root.width - 2 * root.unit);
         height: 20 * root.unit;
         unit: root.unit;
@@ -141,39 +146,75 @@ export component BoardPage inherits Rectangle {
     board-list := ListView {
         visible: root.sections.length > 0;
         x: root.unit;
+        y: 0px;
         width: max(0px, root.width - 2 * root.unit);
+        height: root.height;
         viewport-y <=> root.scroll-y;
         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
 
         for section in root.sections : Rectangle {
+            property <length> group-height: section.group-title == "" ? 0px : 5.25 * root.unit;
+            property <int> pending-catalog: section.loading ? section.catalog-index : -1;
             property <string> p-shape: section.poster-shape != "" ? section.poster-shape : "poster";
-            property <length> section-card-height: p-shape == "landscape"
+            property <length> section-card-height: section.error-message != "" ? 4 * root.unit : p-shape == "landscape"
                 ? (root.card-width - 2 * root.unit) * Theme.landscape-shape-ratio + 6 * root.unit
                 : (p-shape == "square"
                     ? (root.card-width - 2 * root.unit) + 6 * root.unit
                     : root.card-height);
 
             width: parent.width;
-            height: 3 * root.unit + section-card-height + 2 * root.unit;
+            height: group-height + 3 * root.unit + section-card-height + 2 * root.unit;
             background: transparent;
 
             init => {
-                if (section.catalog-index >= 0) {
-                    root.catalog-visible(section.catalog-index);
+                if (self.pending-catalog >= 0) {
+                    root.catalog-visible(self.pending-catalog);
+                }
+            }
+            changed pending-catalog => {
+                if (self.pending-catalog >= 0) {
+                    root.catalog-visible(self.pending-catalog);
+                }
+            }
+
+            if (section.group-title != "") : VerticalLayout {
+                x: root.unit;
+                y: 0px;
+                width: max(0px, parent.width - 3 * root.unit);
+                height: parent.group-height;
+                alignment: start;
+                spacing: 0.25 * root.unit;
+                padding-top: 0.75 * root.unit;
+                Rectangle { height: 1px; background: Theme.divider; }
+                Text {
+                    text: section.group-title;
+                    color: Theme.primary-foreground;
+                    font-size: 1.65 * root.unit;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    text: "Najwyżej oceniane";
+                    color: Theme.text-secondary;
+                    font-size: 0.8 * root.unit;
+                    overflow: elide;
                 }
             }
 
             MediaCatalogRow {
+                y: parent.group-height;
                 width: parent.width;
-                height: parent.height;
+                height: parent.height - parent.group-height;
                 unit: root.unit;
                 poster-shape: p-shape;
                 title: section.is-continue-watching
-                    ? @tr("BOARD_CONTINUE_WATCHING" => "Continue watching")
+                    ? @tr("Recently watched")
                     : section.title;
+                title-font-size: (section.genre-row ? 1.15 : 1.6) * root.unit;
                 loading: section.loading;
                 message: section.error-message;
                 show-see-all: true;
+                see-all-label: @tr("See all titles");
                 card-width: root.card-width;
                 card-height: section-card-height;
                 items: section.items;
@@ -198,8 +239,8 @@ export component BoardPage inherits Rectangle {
                 item-selected(id, media-type, video-id) => {
                     root.item-selected(id, media-type, video-id);
                 }
-                play-clicked(id) => {
-                    root.play-clicked(id);
+                play-clicked(id, video-id) => {
+                    root.play-clicked(id, video-id);
                 }
                 remove-clicked(id) => {
                     if (section.is-continue-watching) {

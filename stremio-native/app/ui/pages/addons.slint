@@ -619,7 +619,7 @@ export component AddonsPage inherits Rectangle {
 
         Rectangle {
             width: root.width < 600px ? 0.9 * root.width : 34 * root.unit;
-            height: 17 * root.unit;
+            height: 29 * root.unit;
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
             border-radius: 0.75 * root.unit;
@@ -649,6 +649,39 @@ export component AddonsPage inherits Rectangle {
                             root.install-addon(root.manifest-url);
                             root.add-modal-open = false;
                         }
+                    }
+                }
+                Text {
+                    text: @tr("Configure an addon or open its setup guide");
+                    color: Theme.text-primary;
+                    font-size: root.unit;
+                    wrap: word-wrap;
+                }
+                for group in [
+                    [
+                        { title: "AIOStreams", url: "https://aiostreams.elfhosted.com/stremio/configure" },
+                        { title: "Docchi", url: "https://stremio.docci.pl/" },
+                        { title: "AIOMetadata", url: "https://aiometadata.elfhosted.com/configure/" },
+                    ],
+                    [
+                        { title: "YARR!", url: "https://github.com/spookyhost1/yarr-stremio" },
+                        { title: "Cauldron", url: "https://github.com/wizaarddlabs/cauldron" },
+                        { title: "Frenchio", url: "https://github.com/aymene69/frenchio" },
+                    ],
+                    [
+                        { title: "Barestreams", url: "https://github.com/nanstate/barestreams" },
+                        { title: "UsenetStreamer", url: "https://github.com/Sanket9225/UsenetStreamer" },
+                        { title: "Napisy24", url: "https://github.com/skoruppa/napisy24-stremio-addon" },
+                    ],
+                ] : HorizontalLayout {
+                    height: 2.75 * root.unit;
+                    spacing: 0.5 * root.unit;
+                    for addon in group : PillButton {
+                        horizontal-stretch: 1;
+                        unit: root.unit;
+                        label: addon.title;
+                        outlined: true;
+                        clicked => { root.configure-addon(addon.url); }
                     }
                 }
                 Rectangle { vertical-stretch: 1; }

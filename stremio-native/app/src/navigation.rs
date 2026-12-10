@@ -83,6 +83,7 @@ pub enum NavigationIntent {
     SelectTab(Tab),
     OpenSearch { query: String },
     SelectDiscoverPreview { media_id: String },
+    ClearDiscoverPreview,
     OpenAddonDetails { transport_url: String },
     OpenDetails { media_id: String },
     OpenPlayer,
@@ -327,6 +328,9 @@ fn reduce(state: &mut NavigationSnapshot, intent: NavigationIntent) -> bool {
             }
             state.discover_preview_id = Some(media_id);
             true
+        }
+        NavigationIntent::ClearDiscoverPreview => {
+            state.root_tab().is_discovery() && state.discover_preview_id.take().is_some()
         }
         NavigationIntent::OpenAddonDetails { transport_url } => {
             if state.active_tab_index() != Tab::Addons.index() {

@@ -208,7 +208,9 @@ pub async fn active_profile_id() -> Result<ProfileId, ProfileError> {
         .map(|row| row.get::<String>(0))
         .transpose()?
         .ok_or(ProfileError::NotFound)?;
-    ProfileId::parse(profile_id)
+    let profile = ProfileId::parse(profile_id)?;
+    crate::preferred_source::set_profile_id(profile.as_str());
+    Ok(profile)
 }
 
 pub async fn set_active_profile(profile_id: &ProfileId) -> Result<(), ProfileError> {
@@ -225,6 +227,7 @@ pub async fn set_active_profile(profile_id: &ProfileId) -> Result<(), ProfileErr
     if changed == 0 {
         return Err(ProfileError::NotFound);
     }
+    crate::preferred_source::set_profile_id(profile_id.as_str());
     Ok(())
 }
 

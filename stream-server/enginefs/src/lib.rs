@@ -1,7 +1,7 @@
 use crate::engine::Engine;
 use anyhow::Result;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -10,6 +10,7 @@ use tracing::debug;
 
 pub mod backend;
 pub mod cache;
+pub mod cache_space;
 pub mod disk_cache;
 pub mod engine;
 pub mod files;
@@ -20,6 +21,8 @@ pub mod metadata_pins;
 pub mod media_policy;
 pub mod content_sniff;
 pub mod source_file_review;
+#[cfg(feature = "librqbit")]
+pub mod source_preview;
 pub mod file_scan;
 pub mod piece_cache;
 pub mod piece_waiter;
@@ -43,12 +46,20 @@ use crate::backend::{
 
 const INACTIVE_TORRENT_REMOVE_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes
 const INACTIVE_TORRENT_PAUSE_GRACE: Duration = Duration::from_secs(15);
+/// Player polls /stats every ~2s while MPV is still loading. Those polls touch
+/// last_accessed but do not open a byte stream, so without this window the
+/// no-seed idle policy pauses the torrent mid-buffer and download drops to 0.
+#[cfg(not(test))]
+const STATS_POLL_KEEPALIVE: Duration = Duration::from_secs(90);
+#[cfg(test)]
+const STATS_POLL_KEEPALIVE: Duration = Duration::from_secs(1);
 const HLS_PLAYBACK_LEASE_TTL: Duration = Duration::from_secs(300);
 const LIBTORRENT_HLS_PLAYBACK_LEASE_TTL: Duration = Duration::from_secs(15);
 
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 
 type EngineRegistry<H> = Arc<RwLock<HashMap<String, Arc<Engine<H>>>>>;
+type EngineLocks = Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
 
 pub fn now_secs() -> u64 {
     START_TIME.get_or_init(Instant::now).elapsed().as_secs()
@@ -60,6 +71,18 @@ fn hls_playback_lease_ttl_secs() -> u64 {
 
 fn playback_lease_is_active(lease: &PlaybackLease, now: u64) -> bool {
     lease.expires_at_secs > now
+}
+
+fn recently_touched_within(last_accessed: u64, now: u64, window_secs: u64) -> bool {
+    now.saturating_sub(last_accessed) < window_secs
+}
+
+fn recently_touched_for_stats(engine: &Engine<impl TorrentHandle>, now: u64) -> bool {
+    recently_touched_within(
+        engine.last_accessed.load(Ordering::SeqCst),
+        now,
+        STATS_POLL_KEEPALIVE.as_secs(),
+    )
 }
 
 const DEFAULT_TRACKERS: &[&str] = &[
@@ -78,6 +101,9 @@ const DEFAULT_TRACKERS: &[&str] = &[
 pub struct BackendEngineFS<B: TorrentBackend> {
     pub backend: Arc<B>,
     engines: EngineRegistry<B::Handle>,
+    engine_open_locks: Arc<EngineLocks>,
+    // A URL or blob without a known hash can add any torrent.
+    unknown_source_gate: Arc<RwLock<()>>,
     tracker_manager: Arc<crate::trackers::TrackerManager>,
     pub cache_dir: std::path::PathBuf,
     pub download_dir: std::path::PathBuf,
@@ -211,6 +237,8 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         let efs = Self {
             backend: Arc::new(backend),
             engines: engines.clone(),
+            engine_open_locks: Arc::new(Mutex::new(HashMap::new())),
+            unknown_source_gate: Arc::new(RwLock::new(())),
             tracker_manager,
             cache_dir,
             download_dir: download_dir.clone(),
@@ -227,6 +255,8 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
 
         let engines_clone = engines.clone();
         let backend_clone = efs.backend.clone();
+        let engine_open_locks = efs.engine_open_locks.clone();
+        let unknown_source_gate = efs.unknown_source_gate.clone();
         let active_streams_clone = efs.active_streams.clone();
         let active_file_streams_clone = efs.active_file_streams.clone();
         let active_file_clone = efs.active_file.clone();
@@ -445,30 +475,27 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
                     }
                 }
 
-                if !to_remove.is_empty() {
-                    let mut write = engines_clone.write().await;
-                    for hash in &to_remove {
-                        debug!(info_hash = %hash, "Auto-removing inactive engine");
-                        write.remove(hash);
-                    }
-                    drop(write);
-
-                    // Actually stop the torrents in the backend session
-                    for hash in to_remove {
-                        if let Err(e) = backend_clone.remove_torrent(&hash).await {
-                            tracing::warn!(
-                                info_hash = %hash,
-                                error = %e,
-                                removed = false,
-                                "Failed to remove inactive torrent from backend"
-                            );
-                        } else {
-                            tracing::info!(
-                                info_hash = %hash,
-                                removed = true,
-                                "Removed inactive torrent from backend"
-                            );
+                for hash in to_remove {
+                    let _source_gate = unknown_source_gate.read().await;
+                    let _retiring = Self::engine_lock(&engine_open_locks, &hash).lock_owned().await;
+                    let engine = {
+                        let engines = engines_clone.write().await;
+                        let Some(engine) = engines.get(&hash) else { continue };
+                        if Arc::strong_count(engine) > 1
+                            || engine.active_streams.load(Ordering::SeqCst) > 0
+                            || recently_touched_for_stats(engine, now_secs())
+                        {
+                            continue;
                         }
+                        engine.retiring.store(true, Ordering::Relaxed);
+                        engine.clone()
+                    };
+                    if let Err(e) = backend_clone.remove_torrent(&hash).await {
+                        engine.retiring.store(false, Ordering::Relaxed);
+                        tracing::warn!(info_hash = %hash, error = %e, "Failed to remove inactive torrent from backend");
+                    } else {
+                        engines_clone.write().await.remove(&hash);
+                        tracing::info!(info_hash = %hash, "Removed inactive torrent from backend");
                     }
                 }
 
@@ -476,9 +503,9 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
                 // playback is active. A later playback request resumes the
                 // torrent before making its requested file wanted.
                 if !seeding_flag.load(Ordering::Relaxed) {
-                    let read = engines_clone.read().await;
+                    let read = engines_clone.read().await.clone();
                     for (hash, engine) in read.iter() {
-                        if engine.handle.manages_playback_lifecycle() {
+                        if engine.retiring.load(Ordering::Relaxed) || engine.handle.manages_playback_lifecycle() {
                             continue;
                         }
                         let hash_active = {
@@ -507,6 +534,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
                             || playback_active
                             || multifile_active
                             || reader_active
+                            || recently_touched_for_stats(engine, now)
                         {
                             continue;
                         }
@@ -547,6 +575,11 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         source: TorrentSource,
         extra_trackers: Option<Vec<String>>,
     ) -> Result<Arc<Engine<B::Handle>>> {
+        let trackers = self.trackers_for_torrent(extra_trackers).await;
+        self.add_torrent_with_trackers(source, trackers).await
+    }
+
+    async fn trackers_for_torrent(&self, extra_trackers: Option<Vec<String>>) -> Vec<String> {
         // Start with default trackers
         let mut trackers: Vec<String> = DEFAULT_TRACKERS.iter().map(|s| s.to_string()).collect();
 
@@ -563,7 +596,7 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
 
         debug!(count = trackers.len(), "Adding torrent with trackers");
 
-        self.add_torrent_with_trackers(source, trackers).await
+        trackers
     }
 
     /// Explicit tracker selection for controlled swarms. All backend metadata
@@ -573,36 +606,141 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         source: TorrentSource,
         trackers: Vec<String>,
     ) -> Result<Arc<Engine<B::Handle>>> {
+        if let Some(hash) = crate::torrent_admission::source_hash(&source) {
+            let _opening = Self::engine_lock(&self.engine_open_locks, &hash).lock_owned().await;
+            self.add_torrent_to_registry(source, trackers).await
+        } else {
+            let _opening = self.unknown_source_gate.write().await;
+            self.add_torrent_to_registry(source, trackers).await
+        }
+    }
 
+    async fn add_torrent_to_registry(
+        &self,
+        source: TorrentSource,
+        trackers: Vec<String>,
+    ) -> Result<Arc<Engine<B::Handle>>> {
         let handle = self.backend.add_torrent(source, trackers).await?;
+        Ok(self.register_engine(handle).await)
+    }
+
+    async fn register_engine(&self, handle: B::Handle) -> Arc<Engine<B::Handle>> {
         let info_hash = handle.info_hash();
 
         let mut engines = self.engines.write().await;
         if let Some(engine) = engines.get(&info_hash) {
             engine.touch();
-            return Ok(engine.clone());
+            return engine.clone();
         }
 
         let engine = Arc::new(Engine::new_with_handle(handle, &info_hash));
         engines.insert(info_hash.clone(), engine.clone());
-        Ok(engine)
+        engine
+    }
+
+    pub async fn open_playback_file(
+        &self,
+        info_hash: &str,
+        trackers: Vec<String>,
+        select: &crate::backend::SelectPlaybackFile<'_>,
+    ) -> Result<(Arc<Engine<B::Handle>>, usize)> {
+        let info_hash = info_hash.to_ascii_lowercase();
+        let _source_gate = self.unknown_source_gate.read().await;
+        let lock = Self::engine_lock(&self.engine_open_locks, &info_hash);
+        let _opening = lock.lock().await;
+        let engine = match self.get_engine(&info_hash).await {
+            Some(engine) => engine,
+            None => {
+                let source = TorrentSource::Url(format!("magnet:?xt=urn:btih:{info_hash}"));
+                let trackers = self.trackers_for_torrent(Some(trackers)).await;
+                let handle = self.backend.add_torrent_for_playback(source, trackers, select).await?;
+                self.register_engine(handle).await
+            }
+        };
+        let index = select(&engine.handle.get_files().await)?;
+        engine.handle.select_playback_file(index).await?;
+        Ok((engine, index))
     }
 
     pub async fn get_engine(&self, info_hash: &str) -> Option<Arc<Engine<B::Handle>>> {
         let engines = self.engines.read().await;
-        let engine = engines.get(&info_hash.to_lowercase()).cloned();
+        let engine = engines.get(&info_hash.to_lowercase())
+            .filter(|engine| !engine.retiring.load(Ordering::Relaxed))
+            .cloned();
         if let Some(engine) = &engine {
             engine.touch();
         }
         engine
     }
 
+    /// Returns the file picked by the HTTP route when there is one active file
+    /// for this torrent. Multiple range requests for the same file count once.
+    pub async fn active_read_file_index(&self, info_hash: &str) -> Option<usize> {
+        let streams = self.active_file_streams.read().await;
+        let mut files = streams.iter().filter_map(|((hash, index), count)| {
+            (*count > 0 && hash.eq_ignore_ascii_case(info_hash)).then_some(*index)
+        });
+        let file = files.next()?;
+        files.next().is_none().then_some(file)
+    }
+
+    /// Stats polls mean the player is still waiting on this torrent. Keep the
+    /// swarm warm under the no-seed idle policy so download does not drop to 0
+    /// before MPV opens a byte range.
+    pub async fn keep_alive_for_stats(&self, info_hash: &str) {
+        let Some(engine) = self.get_engine(info_hash).await else {
+            return;
+        };
+        if !engine.idle_paused.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(err) = engine.handle.resume_torrent().await {
+            tracing::warn!(
+                info_hash = %info_hash,
+                error = %err,
+                "Failed to resume idle torrent for stats poll"
+            );
+            return;
+        }
+        engine.idle_paused.store(false, Ordering::Relaxed);
+        tracing::info!(info_hash = %info_hash, "torrent_resumed_for_stats_poll");
+    }
+
     pub async fn get_or_add_engine(&self, info_hash: &str) -> Result<Arc<Engine<B::Handle>>> {
+        self.get_or_add_engine_with_trackers(info_hash, Vec::new()).await
+    }
+
+    pub async fn get_or_add_engine_with_trackers(
+        &self,
+        info_hash: &str,
+        trackers: Vec<String>,
+    ) -> Result<Arc<Engine<B::Handle>>> {
         if let Some(engine) = self.get_engine(info_hash).await {
             return Ok(engine);
         }
-        let magnet = format!("magnet:?xt=urn:btih:{}", info_hash);
-        self.add_torrent(TorrentSource::Url(magnet), None).await
+        let info_hash = info_hash.to_ascii_lowercase();
+        let source = TorrentSource::Url(format!("magnet:?xt=urn:btih:{info_hash}"));
+        if crate::torrent_admission::source_hash(&source).is_none() {
+            return self.add_torrent(source, Some(trackers)).await;
+        }
+        let lock = Self::engine_lock(&self.engine_open_locks, &info_hash);
+        let _opening = lock.lock().await;
+        if let Some(engine) = self.get_engine(&info_hash).await {
+            return Ok(engine);
+        }
+        let trackers = self.trackers_for_torrent(Some(trackers)).await;
+        self.add_torrent_to_registry(source, trackers).await
+    }
+
+    fn engine_lock(locks: &EngineLocks, info_hash: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = locks.lock().unwrap_or_else(|err| err.into_inner());
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let entry = locks.entry(info_hash.to_owned()).or_default();
+        entry.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            *entry = Arc::downgrade(&lock);
+            lock
+        })
     }
 
     pub async fn remove_engine(&self, info_hash: &str) {
@@ -612,24 +750,75 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
         }
     }
 
-    /// Only explicit closed-playback cleanup uses this. Any reader, probe or
-    /// in-flight metadata owner keeps its Arc and prevents retirement.
+    /// Retire idle engines left behind by failover while protecting readers
+    /// and leases that belong to overlapping playback requests.
+    pub async fn focus_playback_torrent(&self, keep_hash: &str) {
+        let keep = keep_hash.to_lowercase();
+        let victims: Vec<_> = self.engines.read().await.iter()
+            .filter(|(hash, engine)| *hash != &keep && !engine.retiring.load(Ordering::Relaxed))
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        for hash in victims {
+            match self.retire_unreferenced_engine(&hash).await {
+                Ok(true) => tracing::debug!(info_hash = %hash, "retired idle playback engine"),
+                Ok(false) => (),
+                Err(error) => tracing::warn!(info_hash = %hash, %error, "could not retire idle playback engine"),
+            }
+        }
+    }
+
+    /// Any reader, probe or in-flight metadata owner keeps its Arc and
+    /// prevents retirement.
     pub async fn retire_unreferenced_engine(&self, info_hash: &str) -> Result<bool> {
-        let mut engines = self.engines.write().await;
-        if let Some(engine) = engines.get(info_hash) {
+        self.retire_unreferenced_engine_then(info_hash, || Ok(true)).await
+    }
+
+    /// Run storage cleanup after retirement while this hash still cannot be reopened.
+    pub async fn retire_unreferenced_engine_then(
+        &self,
+        info_hash: &str,
+        cleanup: impl FnOnce() -> Result<bool> + Send + 'static,
+    ) -> Result<bool> {
+        let info_hash = info_hash.to_ascii_lowercase();
+        let _source_gate = self.unknown_source_gate.clone().read_owned().await;
+        let _retiring = Self::engine_lock(&self.engine_open_locks, &info_hash).lock_owned().await;
+        let engine = {
+            let engines = self.engines.write().await;
+            let Some(engine) = engines.get(&info_hash) else {
+                drop(engines);
+                return cleanup();
+            };
             if engine.active_streams.load(Ordering::SeqCst) > 0 || Arc::strong_count(engine) > 1 {
                 return Ok(false);
             }
-        } else { return Ok(true); }
-        if self.active_streams.read().await.get(info_hash).copied().unwrap_or(0) > 0
-            || self.active_file_streams.read().await.iter().any(|((hash, _), count)| hash == info_hash && *count > 0)
-            || self.active_playback_leases.read().await.iter().any(|((hash, _), lease)| {
-                hash == info_hash && playback_lease_is_active(lease, now_secs())
-            })
-        { return Ok(false); }
-        self.backend.remove_torrent(info_hash).await?;
-        engines.remove(info_hash);
-        Ok(true)
+            let streams = self.active_streams.read().await;
+            let file_streams = self.active_file_streams.read().await;
+            let leases = self.active_playback_leases.read().await;
+            if streams.get(&info_hash).copied().unwrap_or(0) > 0
+                || file_streams.iter().any(|((hash, _), count)| hash == &info_hash && *count > 0)
+                || leases.iter().any(|((hash, _), lease)| {
+                    hash == &info_hash && playback_lease_is_active(lease, now_secs())
+                })
+            {
+                return Ok(false);
+            }
+            // Keep the entry visible to cache cleanup until the backend is done.
+            engine.retiring.store(true, Ordering::Relaxed);
+            engine.clone()
+        };
+        let backend = self.backend.clone();
+        let engines = self.engines.clone();
+        // Finish the transaction even if the original request is cancelled.
+        // Other hashes can be opened and sampled while the backend removes this one.
+        tokio::spawn(async move {
+            let (_source_gate, _retiring) = (_source_gate, _retiring);
+            if let Err(error) = backend.remove_torrent(&info_hash).await {
+                engine.retiring.store(false, Ordering::Relaxed);
+                return Err(error);
+            }
+            engines.write().await.remove(&info_hash);
+            cleanup()
+        }).await?
     }
 
     /// Inspect backend torrents, not just the UI engine map. In-flight magnet
@@ -640,17 +829,23 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
     }
 
     pub async fn stop_torrent(&self, info_hash: &str) -> Result<()> {
-        self.backend.remove_torrent(&info_hash.to_lowercase()).await?;
+        let info_hash = info_hash.to_ascii_lowercase();
+        let _source_gate = self.unknown_source_gate.read().await;
+        let _stopping = Self::engine_lock(&self.engine_open_locks, &info_hash).lock_owned().await;
+        self.backend.remove_torrent(&info_hash).await?;
         let mut engines = self.engines.write().await;
-        engines.remove(&info_hash.to_lowercase());
+        engines.remove(&info_hash);
         Ok(())
     }
 
     pub async fn get_all_statistics(&self) -> HashMap<String, crate::backend::EngineStats> {
-        let engines = self.engines.read().await;
+        let engines = self.engines.read().await.clone();
         let mut stats = HashMap::new();
-        for (hash, engine) in engines.iter() {
-            stats.insert(hash.clone(), engine.get_statistics().await);
+        for (hash, engine) in engines {
+            if engine.retiring.load(Ordering::Relaxed) {
+                continue;
+            }
+            stats.insert(hash, engine.get_statistics().await);
         }
         stats
     }
@@ -1277,6 +1472,14 @@ impl<B: TorrentBackend + 'static> BackendEngineFS<B> {
                     );
                     return;
                 }
+                let now = now_secs();
+                if recently_touched_for_stats(&engine, now) {
+                    tracing::debug!(
+                        info_hash = %info_hash,
+                        "Skipping idle pause because stats/playback touched the torrent recently"
+                    );
+                    return;
+                }
                 if !engine.handle.stats().await.has_metadata {
                     tracing::debug!(
                         info_hash = %info_hash,
@@ -1532,10 +1735,12 @@ impl BackendEngineFS<LibrqbitBackend> {
         }
     }
     pub async fn pause_all_torrents(&self) {
-        for engine in self.engines.read().await.values() { let _ = engine.handle.pause_torrent().await; }
+        let engines: Vec<_> = self.engines.read().await.values().cloned().collect();
+        for engine in engines { let _ = engine.handle.pause_torrent().await; }
     }
     pub async fn resume_all_torrents(&self) {
-        for engine in self.engines.read().await.values() { let _ = engine.handle.resume_torrent().await; }
+        let engines: Vec<_> = self.engines.read().await.values().cloned().collect();
+        for engine in engines { let _ = engine.handle.resume_torrent().await; }
     }
     pub async fn set_streaming_mode(&self, _enabled: bool) {}
     pub async fn stop(&self) { self.backend.stop().await; }
@@ -1699,6 +1904,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeCounters {
+        add_torrent: AtomicUsize,
         keep_file_downloading: AtomicUsize,
         clear_file_streaming: AtomicUsize,
         resume_torrent: AtomicUsize,
@@ -1706,6 +1912,9 @@ mod tests {
         reconcile_file_priorities: AtomicUsize,
         last_active_file: Mutex<Option<usize>>,
         last_generation: AtomicU64,
+        remove_started: tokio::sync::Notify,
+        allow_remove: tokio::sync::Notify,
+        block_remove: AtomicBool,
     }
 
     #[derive(Clone)]
@@ -1728,6 +1937,8 @@ mod tests {
             _source: TorrentSource,
             _trackers: Vec<String>,
         ) -> Result<Self::Handle> {
+            self.handle.counters.add_torrent.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
             Ok(self.handle.clone())
         }
 
@@ -1736,6 +1947,11 @@ mod tests {
         }
 
         async fn remove_torrent(&self, _info_hash: &str) -> Result<()> {
+            let counters = &self.handle.counters;
+            if counters.block_remove.load(Ordering::Relaxed) {
+                counters.remove_started.notify_one();
+                counters.allow_remove.notified().await;
+            }
             Ok(())
         }
 
@@ -1789,6 +2005,7 @@ mod tests {
                 download_speed: 0.0,
                 upload_speed: 0.0,
                 downloaded: 50,
+                initialization_checked_bytes: None,
                 uploaded: 0,
                 unchoked: 0,
                 peers: 0,
@@ -1896,6 +2113,82 @@ mod tests {
 
     fn test_enginefs() -> (BackendEngineFS<FakeBackend>, Arc<FakeCounters>) {
         test_enginefs_with_file_count(1)
+    }
+
+    #[tokio::test]
+    async fn parallel_requests_open_one_engine_for_the_same_hash() {
+        let (enginefs, counters) = test_enginefs();
+        enginefs.stop_torrent(TEST_HASH).await.unwrap();
+        let uppercase = TEST_HASH.to_ascii_uppercase();
+        let (first, second) = tokio::join!(
+            enginefs.get_or_add_engine(TEST_HASH),
+            enginefs.get_or_add_engine(&uppercase),
+        );
+        assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
+        assert_eq!(counters.add_torrent.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retiring_one_hash_does_not_block_another_hash() {
+        const OTHER_HASH: &str = "123456789abcdef0123456789abcdef012345678";
+        let (enginefs, counters) = test_enginefs();
+        let enginefs = Arc::new(enginefs);
+        let mut other_handle = enginefs.backend.handle.clone();
+        other_handle.info_hash = OTHER_HASH.into();
+        enginefs.engines.write().await.insert(
+            OTHER_HASH.into(),
+            Arc::new(Engine::new_with_handle(other_handle, OTHER_HASH)),
+        );
+
+        counters.block_remove.store(true, Ordering::Relaxed);
+        let retiring = tokio::spawn({
+            let enginefs = enginefs.clone();
+            async move { enginefs.retire_unreferenced_engine(TEST_HASH).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), counters.remove_started.notified()).await.unwrap();
+        let other = tokio::time::timeout(Duration::from_secs(2), enginefs.get_engine(OTHER_HASH)).await.unwrap();
+        assert!(other.is_some());
+        assert!(enginefs.get_engine(TEST_HASH).await.is_none());
+        assert!(enginefs.list_engines().await.iter().any(|hash| hash == TEST_HASH));
+
+        let reopening = enginefs.get_or_add_engine(TEST_HASH);
+        tokio::pin!(reopening);
+        assert!(matches!(futures::poll!(&mut reopening), std::task::Poll::Pending));
+        retiring.abort();
+        assert!(retiring.await.unwrap_err().is_cancelled());
+        counters.allow_remove.notify_one();
+        assert!(reopening.await.is_ok());
+        assert_eq!(counters.add_torrent.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn retiring_source_keeps_its_open_lock_through_storage_cleanup() {
+        let (enginefs, _) = test_enginefs();
+        let reader = enginefs.get_engine(TEST_HASH).await.unwrap();
+        assert!(!enginefs.retire_unreferenced_engine_then(TEST_HASH, || {
+            panic!("cleanup must wait for the existing reader");
+        }).await.unwrap());
+        drop(reader);
+
+        let lock = BackendEngineFS::<FakeBackend>::engine_lock(&enginefs.engine_open_locks, TEST_HASH);
+        let cleanup_lock = lock.clone();
+        assert!(enginefs.retire_unreferenced_engine_then(TEST_HASH, move || {
+            assert!(cleanup_lock.try_lock().is_err());
+            Ok(true)
+        }).await.unwrap());
+        assert!(lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn focusing_another_torrent_preserves_an_open_reader() {
+        let (enginefs, _) = test_enginefs();
+        let reader = enginefs.get_engine(TEST_HASH).await.unwrap();
+        enginefs.focus_playback_torrent("another-torrent").await;
+        assert!(enginefs.get_engine(TEST_HASH).await.is_some());
+
+        drop(reader);
+        enginefs.focus_playback_torrent("another-torrent").await;
+        assert!(enginefs.get_engine(TEST_HASH).await.is_none());
     }
 
     fn test_enginefs_with_file_count(
@@ -2118,6 +2411,16 @@ mod tests {
     async fn idle_pause_runs_when_no_activity_remains() {
         let (enginefs, counters) = test_enginefs_with_file_count(3);
         enginefs.seeding_enabled.store(false, Ordering::Relaxed);
+        {
+            let engines = enginefs.engines.read().await;
+            engines
+                .get(TEST_HASH)
+                .expect("test engine")
+                .last_accessed
+                .store(0, Ordering::SeqCst);
+        }
+        // Test keepalive is 1s; wait so last_accessed ages out.
+        tokio::time::sleep(Duration::from_secs(2)).await;
 
         enginefs
             .schedule_torrent_pause_after(TEST_HASH.to_string(), Duration::from_millis(10))
@@ -2125,6 +2428,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(counters.pause_torrent.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn idle_pause_skips_recent_stats_keepalive() {
+        let (enginefs, counters) = test_enginefs_with_file_count(3);
+        enginefs.seeding_enabled.store(false, Ordering::Relaxed);
+        enginefs
+            .schedule_torrent_pause_after(TEST_HASH.to_string(), Duration::from_millis(10))
+            .await
+            .unwrap();
+        assert_eq!(counters.pause_torrent.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn stats_keepalive_covers_recent_access_only() {
+        assert!(recently_touched_within(100, 100, 90));
+        assert!(recently_touched_within(100, 189, 90));
+        assert!(!recently_touched_within(100, 190, 90));
+        assert!(!recently_touched_within(100, 300, 90));
     }
 
     #[tokio::test]

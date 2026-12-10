@@ -1,10 +1,59 @@
 use std::{
     path::PathBuf,
+    sync::{OnceLock, mpsc},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const MARKER_DIR: &str = "watched";
 static MARKER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type MarkerJob = Box<dyn FnOnce() + Send>;
+static MARKER_QUEUE: OnceLock<Option<mpsc::Sender<MarkerJob>>> = OnceLock::new();
+
+fn marker_queue() -> Option<&'static mpsc::Sender<MarkerJob>> {
+    MARKER_QUEUE
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<MarkerJob>();
+            match std::thread::Builder::new()
+                .name("watched-cache".into())
+                .spawn(move || {
+                    for job in receiver {
+                        job();
+                    }
+                }) {
+                Ok(_) => Some(sender),
+                Err(error) => {
+                    tracing::warn!(%error, "cache_marker_worker_failed");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn enqueue_marker(job: impl FnOnce() + Send + 'static) {
+    if let Some(queue) = marker_queue()
+        && queue.send(Box::new(job)).is_err()
+    {
+        tracing::warn!("cache_marker_worker_unavailable");
+    }
+}
+
+/// Drain pending marker writes after the UI has shut down.
+pub fn flush() {
+    let Some(Some(queue)) = MARKER_QUEUE.get() else {
+        return;
+    };
+    let (sender, receiver) = mpsc::sync_channel(1);
+    if queue
+        .send(Box::new(move || {
+            let _ = sender.send(());
+        }))
+        .is_ok()
+        && receiver.recv_timeout(Duration::from_secs(2)).is_err()
+    {
+        tracing::warn!("cache_marker_flush_timed_out");
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Record {
@@ -17,19 +66,16 @@ struct Record {
 /// Update last-played time when this torrent file is opened.
 /// A replay cancels a previous close. Completion is recorded separately.
 pub fn note_played(info_hash: &str, filename: Option<&str>) {
-    update(info_hash, filename, false);
+    queue_update(info_hash, filename, false);
 }
 
 /// Remember that this file reached 95% of its duration.
 /// Completion itself does not close a paused or buffered player.
 pub fn note_completed(info_hash: &str, filename: Option<&str>) {
-    update(info_hash, filename, true);
+    queue_update(info_hash, filename, true);
 }
 
 pub fn note_closed(info_hash: &str, filename: Option<&str>) {
-    let _guard = MARKER_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
     let hash = info_hash.to_ascii_lowercase();
     if hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return;
@@ -38,26 +84,55 @@ pub fn note_closed(info_hash: &str, filename: Option<&str>) {
         return;
     };
     stream_server::playback_cache::set_playing(&hash, false);
-    let Some(filename) = resolve_filename(&hash, filename) else {
-        return;
+    let filename = filename.map(str::to_owned);
+    let runtime = tokio::runtime::Handle::try_current().ok();
+    enqueue_marker(move || {
+        let started = std::time::Instant::now();
+        let recorded = record_closed(&hash, filename.as_deref(), stamp.as_secs());
+        if started.elapsed() >= Duration::from_millis(250) {
+            tracing::warn!(
+                elapsed_ms = started.elapsed().as_millis(),
+                "cache_close_marker_slow"
+            );
+        }
+        if recorded
+            && let Some(runtime) = runtime
+            && let Some(state) = stream_server::GLOBAL_STATE
+                .read()
+                .ok()
+                .and_then(|state| state.clone())
+        {
+            runtime.spawn(stream_server::cache_cleaner::after_playback_closed(
+                std::sync::Arc::new(state),
+            ));
+        }
+    });
+}
+
+fn record_closed(hash: &str, filename: Option<&str>, stamp: u64) -> bool {
+    let _guard = MARKER_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(filename) = resolve_filename(hash, filename) else {
+        return false;
     };
     let filename = filename.as_str();
     if filename.is_empty() {
-        return;
+        return false;
     }
     let directory = crate::paths::get()
         .streaming_server_cache()
         .join(MARKER_DIR);
     if std::fs::create_dir_all(&directory).is_err() {
-        return;
+        return false;
     }
-    let marker = marker_path(&hash);
+    let marker = marker_path(hash);
     let mut records = std::fs::read_to_string(&marker)
         .ok()
         .map(|text| {
             parse_records(&stream_server::cache_cleaner::normalize_watched_text(
                 crate::paths::get().streaming_server_cache(),
-                &hash,
+                hash,
                 &text,
             ))
         })
@@ -67,32 +142,27 @@ pub fn note_closed(info_hash: &str, filename: Option<&str>) {
         .iter_mut()
         .find(|record| record.filename == filename || (filename.is_empty() && only_one))
     {
-        record.closed_at = Some(stamp.as_secs());
+        record.closed_at = Some(stamp);
         if !filename.is_empty() {
             record.filename = filename.to_owned();
         }
     } else {
         records.push(Record {
-            last_played: stamp.as_secs(),
+            last_played: stamp,
             completed: false,
             filename: filename.to_owned(),
-            closed_at: Some(stamp.as_secs()),
+            closed_at: Some(stamp),
         });
     }
     match std::fs::write(marker, render_records(&records)) {
         Ok(()) => {
-            tracing::info!(info_hash = %hash, file = filename, closed_at = stamp.as_secs(), delete_after = stamp.as_secs(), "cache_cleanup_scheduled")
+            tracing::info!(info_hash = %hash, file = filename, closed_at = stamp, delete_after = stamp, "cache_cleanup_scheduled");
+            true
         }
-        Err(error) => tracing::warn!(info_hash = %hash, %error, "cache_cleanup_schedule_failed"),
-    }
-    if let Some(state) = stream_server::GLOBAL_STATE
-        .read()
-        .ok()
-        .and_then(|state| state.clone())
-    {
-        tokio::spawn(stream_server::cache_cleaner::after_playback_closed(
-            std::sync::Arc::new(state),
-        ));
+        Err(error) => {
+            tracing::warn!(info_hash = %hash, %error, "cache_cleanup_schedule_failed");
+            false
+        }
     }
 }
 
@@ -199,14 +269,6 @@ fn drop_record(hash: &str, filename: &str) {
     }
 }
 
-pub fn torrent_hash(player: &stremio_core::models::player::Player) -> Option<String> {
-    let source = &player.selected.as_ref()?.stream.source;
-    let stremio_core::types::resource::StreamSource::Torrent { info_hash, .. } = source else {
-        return None;
-    };
-    Some(hex::encode(info_hash))
-}
-
 fn resolve_filename(hash: &str, raw: Option<&str>) -> Option<String> {
     let resolved = stream_server::playback_cache::resolve_filename(
         crate::paths::get().streaming_server_cache(),
@@ -220,10 +282,7 @@ fn resolve_filename(hash: &str, raw: Option<&str>) -> Option<String> {
     resolved
 }
 
-fn update(info_hash: &str, filename: Option<&str>, completed: bool) {
-    let _guard = MARKER_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+fn queue_update(info_hash: &str, filename: Option<&str>, completed: bool) {
     let hash = info_hash.to_ascii_lowercase();
     if hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return;
@@ -231,24 +290,32 @@ fn update(info_hash: &str, filename: Option<&str>, completed: bool) {
     let Ok(stamp) = SystemTime::now().duration_since(UNIX_EPOCH) else {
         return;
     };
+    let filename = filename.map(str::to_owned);
+    enqueue_marker(move || update(&hash, filename.as_deref(), completed, stamp.as_secs()));
+}
+
+fn update(hash: &str, filename: Option<&str>, completed: bool, stamp: u64) {
+    let _guard = MARKER_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let directory = crate::paths::get()
         .streaming_server_cache()
         .join(MARKER_DIR);
     if std::fs::create_dir_all(&directory).is_err() {
         return;
     }
-    let marker = marker_path(&hash);
+    let marker = marker_path(hash);
     let mut records = std::fs::read_to_string(&marker)
         .ok()
         .map(|text| {
             parse_records(&stream_server::cache_cleaner::normalize_watched_text(
                 crate::paths::get().streaming_server_cache(),
-                &hash,
+                hash,
                 &text,
             ))
         })
         .unwrap_or_default();
-    let Some(filename) = resolve_filename(&hash, filename) else {
+    let Some(filename) = resolve_filename(hash, filename) else {
         return;
     };
     if completed
@@ -258,7 +325,7 @@ fn update(info_hash: &str, filename: Option<&str>, completed: bool) {
     {
         return;
     }
-    upsert(&mut records, &filename, completed, stamp.as_secs());
+    upsert(&mut records, &filename, completed, stamp);
     match std::fs::write(marker, render_records(&records)) {
         Ok(()) => {
             tracing::info!(info_hash = %hash, file = %filename, completed, "cache_cleanup_playback_recorded")
@@ -348,6 +415,25 @@ fn upsert(records: &mut Vec<Record>, filename: &str, completed: bool, now: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enqueuing_a_marker_does_not_wait_for_a_slow_earlier_write() {
+        let (worker_started, started) = mpsc::channel();
+        let (release_worker, released) = mpsc::channel();
+        let (order, operations) = mpsc::channel();
+        let first = order.clone();
+        enqueue_marker(move || {
+            worker_started.send(()).unwrap();
+            released.recv_timeout(Duration::from_secs(2)).unwrap();
+            first.send(1).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        enqueue_marker(move || order.send(2).unwrap());
+        assert!(operations.try_recv().is_err());
+        release_worker.send(()).unwrap();
+        flush();
+        assert_eq!(operations.try_iter().collect::<Vec<_>>(), vec![1, 2]);
+    }
 
     #[test]
     fn legacy_marker_is_treated_as_completed() {

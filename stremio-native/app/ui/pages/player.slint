@@ -3,6 +3,8 @@ import { Theme, IconData } from "../theme.slint";
 import { ButtonSurface, ControlIcon, ChevronTextButton, IconAction, MenuButton, PillButton } from "../components/button.slint";
 import { Video } from "../components/media_rows.slint";
 import { SeasonSelectField } from "../components/select.slint";
+import { PajdflixMovieLoading } from "../components/brand_animations.slint";
+import { StartupSourcePanel, StartupSourceRow } from "../components/startup_source_panel.slint";
 import { Slider } from "../components/slider.slint";
 import {
     PopupMenuSurface,
@@ -17,6 +19,13 @@ import { EpisodeItem, StreamLink } from "details.slint";
 export struct CastDevice {
     id: string,
     name: string,
+}
+
+export struct StartupDownload {
+    checking: bool,
+    receiving: bool,
+    percent-known: bool,
+    percent: float,
 }
 
 component PlayerIconButton inherits ButtonSurface {
@@ -48,6 +57,48 @@ component PlayerIconButton inherits ButtonSurface {
         size-ratio: 0.4;
         source: root.icon-source;
         colorize: root.active ? root.active-foreground-color : root.foreground-color;
+    }
+}
+
+component PlayerOverlayButton inherits ButtonSurface {
+    in property <string> label;
+    in property <length> player-width;
+    in property <length> right-inset: 48px;
+
+    x: root.player-width - self.width - root.right-inset;
+    width: min(max(0px, root.player-width - 2 * root.right-inset), caption.preferred-width + 64px);
+    height: 48px;
+    clip: true;
+    border-radius: self.height / 2;
+    border-width: root.has-focus ? root.focus-outline-size : 1px;
+    border-color: root.has-focus ? Theme.surface-light : Theme.divider;
+    background: root.has-hover ? Theme.card-background.with-alpha(0.95)
+        : Theme.modal-background.with-alpha(0.85);
+    accessible-name: root.label;
+    z: 160;
+
+    animate y { duration: Theme.motion-panel; easing: ease-out; }
+    animate background { duration: Theme.motion-fast; }
+
+    Image {
+        x: 18px;
+        y: (parent.height - self.height) / 2;
+        width: 18px;
+        height: 18px;
+        source: @image-url("../assets/images/icons/chevron-forward.svg");
+        colorize: Theme.text-primary;
+    }
+
+    caption := Text {
+        x: 44px;
+        width: max(0px, parent.width - 64px);
+        height: parent.height;
+        text: root.label;
+        color: Theme.text-primary;
+        font-size: 14px;
+        font-weight: 600;
+        overflow: elide;
+        vertical-alignment: center;
     }
 }
 
@@ -255,15 +306,25 @@ export component PlayerPage inherits Rectangle {
     height: 720px;
     in property <string> item-title: "";
     in property <string> stream-name: "";
+    in property <string> video-quality: "";
+    in property <bool> show-playback-diagnostics: false;
+    in property <string> torrent-decision: "";
+    in property <string> torrent-metrics: "";
     in property <string> info-hash: "";
     in property <bool> torrent-warning: false;
     in property <bool> vpn-notice: false;
     in property <image> poster-image;
     in property <image> video-frame;
     in property <bool> has-video-frame: false;
+    in property <bool> brand-motion-enabled: true;
     in property <bool> loading: false;
+    in property <bool> searching-sources: false;
+    in-out property <bool> play-when-ready: false;
     in property <bool> buffering: false;
     in property <float> buffering-percent: 0.0;
+    in property <StartupDownload> startup-download;
+    in property <[StartupSourceRow]> startup-source-rows;
+    in property <string> startup-source-scale;
     in property <string> error-message: "";
     in property <bool> unsafe-source-available: false;
     in property <bool> unsafe-next-available: false;
@@ -292,6 +353,8 @@ export component PlayerPage inherits Rectangle {
     in property <string> elapsed-time-str: "00:00";
     in property <string> total-time-str: "00:00";
     in property <float> duration-seconds: 0;
+    in property <float> startup-position-seconds: 0;
+    in property <float> startup-duration-estimate: 0;
     in property <float> seek-step-seconds: 10.0;
 
     // Track data lists
@@ -334,6 +397,21 @@ export component PlayerPage inherits Rectangle {
     in-out property <int> next-video-countdown: 10;
     in property <float> next-popup-duration-seconds: 35;
     private property <bool> next-popup-dismissed: false;
+    private property <bool> next-episode-preparation-requested: false;
+    private property <bool> next-episode-preparation-skipped: false;
+    in-out property <bool> next-episode-preparation-finished: false;
+    private property <float> remaining-playback-seconds: duration-seconds * (1 - progress);
+    private property <bool> next-episode-preparation-visible: is-series && has-next-episode
+        && has-video-frame && !pip-active && !buffering && !loading && error-message == ""
+        && end-prompt-step == 0 && !show-next-video-popup && !next-episode-preparation-skipped
+        && !next-episode-preparation-finished && active-video-id != ""
+        && remaining-playback-seconds > 0
+        && remaining-playback-seconds <= min(600, duration-seconds / 2);
+    private property <length> overlay-button-bottom: controls-visible ? 230px : 120px;
+    callback prepare-next-episode();
+    in-out property <bool> season-preparation-enabled: true;
+    callback season-preparation-changed(bool);
+    callback skip-next-episode-preparation();
     callback dismiss-next-video-popup();
     in property <[CastDevice]> cast-devices: [];
     in property <bool> cast-devices-loading: false;
@@ -397,12 +475,17 @@ export component PlayerPage inherits Rectangle {
     // Callbacks to Rust
     callback toggle-pause();
     callback seek(float);
+    callback startup-seek(float);
+    callback refresh-startup-source-stats();
     callback seek-relative(float);
     callback seek-hover(float);
     callback seek-leave();
     callback change-volume(float);
     callback toggle-mute();
     callback change-subtitle(int);
+    callback retry-polish-subtitles();
+    callback use-manual-subdl();
+    in property <bool> manual-subdl-available: false;
     callback change-secondary-subtitle(int);
     callback change-audio(int);
     callback change-subtitle-delay(float);
@@ -428,6 +511,7 @@ export component PlayerPage inherits Rectangle {
     callback end-prompt-delete();
     callback end-prompt-keep();
     callback choose-another-stream();
+    callback reject-source(bool);
     callback return-to-details();
     callback switch-stream(string);
     callback copy-stream-link();
@@ -463,15 +547,32 @@ export component PlayerPage inherits Rectangle {
     in-out property <length> context-menu-x: root.width * 0.52;
     in-out property <length> context-menu-y: root.height * 0.48;
     in-out property <bool> controls-visible: true;
-    property <bool> buffer-pulse: false;
-    property <length> buffer-logo-size: min(240px, min(root.width / 3, root.height / 3));
-    private property <float> start-progress: 0.0;
-    private property <bool> start-finishing: false;
-    property <float> buffer-visual-progress: root.start-progress;
-    private property <float> loading-progress: max(0.0, min(100.0, root.start-progress));
+    private property <bool> selecting-startup-position: !root.has-video-frame && (root.loading || root.buffering)
+        && root.error-message == "";
+    private property <float> startup-timeline-duration: root.duration-seconds > 0
+        ? root.duration-seconds : root.startup-duration-estimate;
+
+    pure function padded-time(value: float) -> string {
+        return (value < 10 ? "0" : "") + value;
+    }
+
+    pure function timeline-time(seconds: float) -> string {
+        let total = round(max(0, seconds));
+        let hours = floor(total / 3600);
+        let minutes = floor(Math.mod(total, 3600) / 60);
+        return (hours > 0 ? root.padded-time(hours) + ":" : "")
+            + root.padded-time(minutes) + ":" + root.padded-time(Math.mod(total, 60));
+    }
+    private property <bool> show-startup-source-stats: false;
+    private property <bool> startup-source-stats-visible: root.show-startup-source-stats
+        && !root.has-video-frame && !root.pip-active && root.error-message == "";
+    private property <bool> checking-download: root.startup-download.checking
+        || (!root.torrent-warning && root.buffering-percent > 0.0);
+    private property <float> loading-progress: root.startup-download.percent-known
+        ? root.startup-download.percent : (root.checking-download ? max(0.0, min(100.0, root.buffering-percent)) : 0.0);
     private property <bool> volume-osd-visible: false;
     private property <int> volume-osd-level: -1;
-    private property <float> volume-osd-value: 1.0;
+    private property <float> volume-maximum: 2.0;
     private property <string> options-focused-submenu: "";
     private property <string> pending-submenu-focus: "";
     private property <string> restore-options-focus: "";
@@ -573,8 +674,34 @@ export component PlayerPage inherits Rectangle {
     }
 
     changed active-video-id => {
+        root.show-startup-source-stats = false;
         root.next-popup-dismissed = false;
         root.show-next-video-popup = false;
+        root.next-episode-preparation-requested = false;
+        root.next-episode-preparation-skipped = false;
+        root.next-episode-preparation-finished = false;
+    }
+
+    changed has-video-frame => {
+        if (root.has-video-frame) {
+            root.show-startup-source-stats = false;
+        }
+    }
+
+    Timer {
+        interval: 1s;
+        running: root.startup-source-stats-visible;
+        triggered => { root.refresh-startup-source-stats(); }
+    }
+
+    next-episode-preparation-timer := Timer {
+        interval: 5s;
+        running: root.next-episode-preparation-visible && !root.paused
+            && !root.next-episode-preparation-requested;
+        triggered => {
+            root.next-episode-preparation-requested = true;
+            root.prepare-next-episode();
+        }
     }
 
     changed progress => {
@@ -598,57 +725,10 @@ export component PlayerPage inherits Rectangle {
         }
     }
 
-    buffering-pulse-timer := Timer {
-        interval: 1s;
-        running: loading && !has-video-frame;
-        triggered => { buffer-pulse = !buffer-pulse; }
-    }
-
-    // Startup readiness: 100% means the first video frame. Whole-file download
-    // percent says nothing about when playback starts, so the bar eases toward
-    // a phase ceiling and only real MPV cache fill can push it past that.
-    start-progress-timer := Timer {
-        interval: 100ms;
-        running: !root.has-video-frame && root.error-message == "";
-        triggered => {
-            let connecting = root.torrent-warning && root.download-speed == "";
-            let ceiling = root.buffering-percent > 0.0
-                ? min(97.0, 70.0 + root.buffering-percent * 0.27)
-                : (connecting ? 30.0 : 85.0);
-            let rate = connecting ? 0.025 : 0.04;
-            if (root.start-progress < ceiling) {
-                root.start-progress = min(ceiling,
-                    root.start-progress + max(0.08, (ceiling - root.start-progress) * rate));
-            }
-        }
-    }
-
-    changed has-video-frame => {
-        if (root.has-video-frame) {
-            if (root.start-progress > 0.0) {
-                root.start-progress = 100.0;
-                root.start-finishing = true;
-            }
-        } else {
-            root.start-finishing = false;
-            root.start-progress = 0.0;
-        }
-    }
-
-    start-finish-timer := Timer {
-        interval: 450ms;
-        running: root.start-finishing;
-        triggered => {
-            root.start-finishing = false;
-            root.start-progress = 0.0;
-        }
-    }
-
     changed volume => {
         let displayed-level = round(root.volume * 100);
         if (displayed-level != root.volume-osd-level) {
             root.volume-osd-level = displayed-level;
-            root.volume-osd-value = root.volume;
             root.volume-osd-visible = true;
             volume-osd-timer.restart();
         }
@@ -692,14 +772,13 @@ export component PlayerPage inherits Rectangle {
         z: 0;
     }
 
-    // Retain the artwork only until libmpv publishes an actual decoded frame.
-    // Cache state may remain active after that point and must not mask video.
+    // Keep the startup canvas until libmpv publishes a decoded frame.
     if (!has-video-frame && error-message == "") : Rectangle {
         width: 100%;
         height: 100%;
-        background: #000000;
+        background: #050505;
         z: 2;
-        Image {
+        if (root.pip-active) : Image {
             source: poster-image;
             width: 100%;
             height: 100%;
@@ -960,82 +1039,67 @@ export component PlayerPage inherits Rectangle {
 
 
 
-    // Match the web player: buffering is a transparent, pulsing Stremio mark.
-    // The foreground fill follows torrent/cache progress while the faded mark
-    // remains visible behind it. Video is never covered by an opaque scrim.
-    if ((!has-video-frame || root.start-finishing) && error-message == "") : Rectangle {
+    // The startup bar displays measured download or player buffer fill.
+    if (!has-video-frame && error-message == "") : Rectangle {
         width: 100%;
         height: 100%;
         background: transparent;
         z: 20;
-        opacity: root.start-finishing ? 0.0 : 1.0;
-        animate opacity { duration: 400ms; delay: 120ms; easing: ease-in; }
 
-        buffer-mark := Rectangle {
-            width: buffer-pulse ? buffer-logo-size * 1.05 : buffer-logo-size;
-            height: buffer-pulse ? buffer-logo-size * 1.05 : buffer-logo-size;
-            x: (parent.width - self.width) / 2;
-            y: (parent.height - self.height) / 2;
-            background: transparent;
-            opacity: buffer-pulse ? 1.0 : 0.4;
-
-            animate width { duration: 1s; easing: ease-in-out; }
-            animate height { duration: 1s; easing: ease-in-out; }
-            animate opacity { duration: 1s; easing: ease-in-out; }
-
-            Image {
-                width: 100%;
-                height: 100%;
-                source: @image-url("../assets/images/pajdflix.png");
-                image-fit: contain;
-                opacity: 0.55;
-            }
-
-            Rectangle {
-                width: parent.width * max(0.0, min(100.0, buffer-visual-progress)) / 100.0;
-                height: parent.height;
-                clip: true;
-                background: transparent;
-
-                Image {
-                    width: buffer-mark.width;
-                    height: buffer-mark.height;
-                    source: @image-url("../assets/images/pajdflix.png");
-                    image-fit: contain;
+        if (!root.has-video-frame && !root.pip-active) : PajdflixMovieLoading {
+            width: 100%;
+            height: 100%;
+            motion-enabled: root.brand-motion-enabled;
+            open-details => {
+                root.show-startup-source-stats = !root.show-startup-source-stats;
+                if (root.show-startup-source-stats) {
+                    root.refresh-startup-source-stats();
                 }
             }
         }
 
-        // Keep the track well below the P mark and the status line, so it
-        // never sits on top of "Pobrano …" / speed and stays above the
-        // control bar / subtitle safe area.
         Rectangle {
-            y: parent.height - (root.controls-visible && !pip-active ? 204px : 88px);
+            y: parent.height - (root.controls-visible && !pip-active ? 216px : 100px)
+                - (root.pip-active ? 0px : 44px);
             width: 100%;
-            height: 44px;
+            height: root.pip-active ? 62px : 106px;
             background: transparent;
 
             VerticalLayout {
-                x: max(24px, (parent.width - min(320px, parent.width - 48px)) / 2);
-                width: min(320px, parent.width - 48px);
+                x: max(24px, (parent.width - self.width) / 2);
+                width: min(400px, parent.width - 48px);
                 height: 100%;
-                spacing: 10px;
+                spacing: 6px;
                 alignment: center;
 
                 Text {
                     width: 100%;
-                    height: 16px;
-                    text: (root.start-finishing
-                        ? "Start"
-                        : (root.torrent-warning && root.download-speed == ""
-                            ? "Łączenie ze źródłem…" : "Przygotowywanie filmu…"))
-                        + "  " + floor(root.loading-progress) + "%"
-                        + (root.download-speed != "" && !root.start-finishing
-                            ? "   " + root.download-speed : "");
+                    height: 18px;
+                    text: root.searching-sources ? "Nadal szukam źródła…"
+                        : root.checking-download ? "Sprawdzanie pobierania…" : "Przygotowywanie filmu…";
                     color: #ffffff;
-                    opacity: 0.38;
+                    opacity: 0.82;
+                    font-size: 13px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if (root.checking-download && !root.searching-sources) : Text {
+                    width: 100%;
+                    height: 16px;
+                    text: (root.startup-download.checking
+                        ? (root.startup-download.receiving ? "Dane docierają"
+                            : root.startup-download.percent >= 100.0 ? "Plik gotowy" : "Czekam na dane")
+                        : "Bufor odtwarzacza " + floor(root.loading-progress) + "%")
+                        + (root.startup-download.percent-known
+                            ? "  ·  Pobrano " + (root.loading-progress > 0.0 && root.loading-progress < 0.1
+                                ? "<0,1" : "" + floor(root.loading-progress * 10.0) / 10.0) + "% pliku" : "")
+                        + (root.show-playback-diagnostics && root.download-speed != "" ? "  ·  " + root.download-speed : "");
+                    color: #ffffff;
+                    opacity: 0.64;
                     font-size: 11px;
-                    font-weight: 500;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                     overflow: elide;
@@ -1060,6 +1124,17 @@ export component PlayerPage inherits Rectangle {
                 }
             }
         }
+    }
+
+    if (root.startup-source-stats-visible) : StartupSourcePanel {
+        width: min(390px, max(0px, root.width - 32px));
+        height: min(440px, max(0px, root.height - self.y - 110px));
+        x: root.width - self.width - 16px;
+        y: root.vpn-notice ? 144px : 82px;
+        z: 155;
+        sources: root.startup-source-rows;
+        scale: root.startup-source-scale;
+        close => { root.show-startup-source-stats = false; }
     }
 
     if (vpn-notice && !pip-active) : Rectangle {
@@ -1121,16 +1196,38 @@ export component PlayerPage inherits Rectangle {
             spacing: 12px;
             alignment: start;
 
-            Text {
+            VerticalLayout {
                 horizontal-stretch: 1;
-                text: item-title != ""
-                    ? item-title
-                    : (stream-name != "" ? stream-name : "Ładowanie…");
-                color: Theme.text-primary;
-                font-size: 19px;
-                font-weight: 500;
-                vertical-alignment: center;
-                overflow: elide;
+                alignment: center;
+                spacing: 3px;
+
+                Text {
+                    text: item-title != "" ? item-title : (stream-name != "" ? stream-name : "Ładowanie…");
+                    color: Theme.text-primary;
+                    font-size: 19px;
+                    font-weight: 500;
+                    overflow: elide;
+                }
+
+                if (root.video-quality != "") : Text {
+                    text: root.video-quality;
+                    color: Theme.text-secondary;
+                    font-size: 12px;
+                }
+
+                if (root.show-playback-diagnostics && root.torrent-metrics != "") : Text {
+                    text: root.stream-name == "" ? root.torrent-decision : root.torrent-decision + " · " + root.stream-name;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    overflow: elide;
+                }
+
+                if (root.show-playback-diagnostics && root.torrent-metrics != "") : Text {
+                    text: root.torrent-metrics;
+                    color: Theme.text-primary;
+                    font-size: 12px;
+                    overflow: elide;
+                }
             }
 
             if (active-shader-preset > 0) : Rectangle {
@@ -1367,6 +1464,20 @@ export component PlayerPage inherits Rectangle {
                 background: Theme.divider;
             }
 
+            if (root.is-series) : HorizontalLayout {
+                height: 38px;
+                alignment: center;
+                PillButton {
+                    height: 32px;
+                    label: root.season-preparation-enabled ? "✓ Przygotowuj sezon" : "Przygotowuj sezon";
+                    primary: root.season-preparation-enabled;
+                    clicked => {
+                        root.season-preparation-enabled = !root.season-preparation-enabled;
+                        root.season-preparation-changed(root.season-preparation-enabled);
+                    }
+                }
+            }
+
             episode-list := ListView {
                 visible: root.is-series;
                 vertical-stretch: 1;
@@ -1401,58 +1512,35 @@ export component PlayerPage inherits Rectangle {
         }
     }
 
-    if (show-skip-button) : Rectangle {
-        x: parent.width - self.width - 48px;
-        y: parent.height - self.height - (controls-visible ? 230px : 120px);
-        height: 48px;
-        clip: true;
-        background: touch-area.has-hover ? Theme.card-background.with-alpha(0.95) : Theme.modal-background.with-alpha(0.85);
-        border-radius: self.height / 2;
-        border-width: 1px;
-        border-color: Theme.divider;
-        z: 160;
+    if (show-skip-button) : PlayerOverlayButton {
+        player-width: root.width;
+        y: parent.height - self.height - root.overlay-button-bottom;
+        label: root.skip-label(root.skip-button-label);
+        clicked => { root.skip-segment(); }
+    }
 
-        animate y { duration: Theme.motion-panel; easing: ease-out; }
-        animate background { duration: Theme.motion-fast; }
+    if (!root.has-video-frame && (root.loading || root.searching-sources)
+        && !root.pip-active && root.error-message == "") : PlayerOverlayButton {
+        player-width: root.width;
+        y: parent.height - self.height - root.overlay-button-bottom;
+        label: root.play-when-ready ? "✓ Odtworzy się automatycznie" : "Odtwórz, gdy gotowe";
+        clicked => { root.play-when-ready = !root.play-when-ready; }
+    }
 
-        touch-area := TouchArea {
-            width: 100%;
-            height: 100%;
-            clicked => { root.skip-segment(); }
-        }
-
-        HorizontalLayout {
-            height: parent.height;
-            alignment: center;
-            spacing: 8px;
-            padding-left: 18px;
-            padding-right: 20px;
-
-            VerticalLayout {
-                alignment: center;
-
-                Image {
-                    source: @image-url("../assets/images/icons/chevron-forward.svg");
-                    width: 18px;
-                    height: 18px;
-                    colorize: Theme.text-primary;
-                }
-            }
-
-            Text {
-                text: root.skip-label(root.skip-button-label);
-                color: Theme.text-primary;
-                font-size: 14px;
-                font-weight: 600;
-                vertical-alignment: center;
-            }
+    if (root.next-episode-preparation-visible) : PlayerOverlayButton {
+        player-width: root.width;
+        y: parent.height - self.height - root.overlay-button-bottom - (root.show-skip-button ? 60px : 0px);
+        label: @tr("Skip download");
+        clicked => {
+            root.next-episode-preparation-skipped = true;
+            root.skip-next-episode-preparation();
         }
     }
 
     // Official web control-bar geometry: a 10rem fade, a 2.5rem seek row and
     // a 4rem button row with 2rem page gutters. Explicit anchors keep the
     // timeline and right-side controls full-width on every Slint renderer.
-    if (controls-visible && !pip-active) : Rectangle {
+    if ((controls-visible || root.selecting-startup-position) && !pip-active) : Rectangle {
         y: parent.height - 160px;
         width: 100%;
         height: 160px;
@@ -1464,14 +1552,16 @@ export component PlayerPage inherits Rectangle {
             y: 48px;
             width: 88px;
             height: 40px;
-            text: elapsed-time-str;
+            text: root.selecting-startup-position
+                ? root.timeline-time(timeline.dragging ? timeline.value * root.startup-timeline-duration : root.startup-position-seconds)
+                : elapsed-time-str;
             color: Theme.primary-foreground;
             font-size: 17px;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
 
-        Slider {
+        timeline := Slider {
             x: 120px;
             y: 48px;
             width: max(40px, parent.width - 240px);
@@ -1480,7 +1570,10 @@ export component PlayerPage inherits Rectangle {
             minimum: 0;
             maximum: 1;
             step: 0.001;
-            value: progress;
+            value: root.selecting-startup-position
+                ? (root.startup-timeline-duration > 0 ? min(1.0, root.startup-position-seconds / root.startup-timeline-duration) : 0.0)
+                : progress;
+            enabled: !root.selecting-startup-position || root.startup-timeline-duration > 0;
             buffered: buffered-percent / 100;
             track-inset: 10px;
             track-size: 6px;
@@ -1493,8 +1586,14 @@ export component PlayerPage inherits Rectangle {
             thumb-color: Theme.accent;
             thumb-border-width: 4px;
             thumb-border-color: Theme.primary-accent.with-alpha(0.6);
-            completed(value) => { root.seek(value); }
-            hover-position-changed(val) => { root.seek-hover(val); }
+            completed(value) => {
+                if (root.selecting-startup-position) {
+                    root.startup-seek(value * root.startup-timeline-duration);
+                } else {
+                    root.seek(value);
+                }
+            }
+            hover-position-changed(val) => { if (!root.selecting-startup-position) { root.seek-hover(val); } }
             hover-left => { root.seek-leave(); }
         }
 
@@ -1578,7 +1677,9 @@ export component PlayerPage inherits Rectangle {
             y: 48px;
             width: 88px;
             height: 40px;
-            text: total-time-str;
+            text: root.selecting-startup-position && root.duration-seconds <= 0
+                ? (root.startup-duration-estimate > 0 ? "≈" + root.timeline-time(root.startup-duration-estimate) : "—:—")
+                : total-time-str;
             color: Theme.primary-foreground;
             font-size: 17px;
             horizontal-alignment: center;
@@ -1626,7 +1727,8 @@ export component PlayerPage inherits Rectangle {
                 height: 64px;
                 unit: 16px;
                 minimum: 0;
-                maximum: 2;
+                maximum: root.volume-maximum;
+                controlled: true;
                 step: 0.01;
                 value: muted ? 0.0 : volume;
                 track-inset: 8px;
@@ -1896,11 +1998,11 @@ export component PlayerPage inherits Rectangle {
                 Image {
                     width: 72px;
                     height: 72px;
-                    source: (muted || root.volume-osd-value == 0.0)
+                    source: (muted || root.volume == 0.0)
                         ? @image-url("../assets/images/icons/volume-mute.svg")
-                        : (root.volume-osd-value < 0.3
+                        : (root.volume < 0.3
                             ? @image-url("../assets/images/icons/volume-low.svg")
-                            : (root.volume-osd-value < 0.7
+                            : (root.volume < 0.7
                                 ? @image-url("../assets/images/icons/volume-medium.svg")
                                 : @image-url("../assets/images/icons/volume-high.svg")));
                     colorize: Theme.primary-foreground;
@@ -1913,9 +2015,10 @@ export component PlayerPage inherits Rectangle {
                 height: 24px;
                 unit: 16px;
                 minimum: 0;
-                maximum: 2;
+                maximum: root.volume-maximum;
+                controlled: true;
                 step: 0.01;
-                value: muted ? 0.0 : root.volume-osd-value;
+                value: muted ? 0.0 : root.volume;
                 track-inset: 0px;
                 track-size: 6px;
                 thumb-size: 16px;
@@ -2020,6 +2123,23 @@ export component PlayerPage inherits Rectangle {
             VerticalLayout {
                 padding: 16px;
                 spacing: 8px;
+
+                if (root.stream-name != "" && root.error-message == "") : PlayerMenuOption {
+                    icon-source: @image-url("../assets/images/icons/thumbs-down-outline.svg");
+                    label: "Pomiń na razie";
+                    clicked => {
+                        root.close-options-hierarchy();
+                        root.reject-source(false);
+                    }
+                }
+                if (root.stream-name != "" && root.error-message == "") : PlayerMenuOption {
+                    icon-source: @image-url("../assets/images/icons/thumbs-down-outline.svg");
+                    label: "Odrzuć na stałe";
+                    clicked => {
+                        root.close-options-hierarchy();
+                        root.reject-source(true);
+                    }
+                }
 
                 playback-tools-trigger := PlayerMenuSubTrigger {
                 icon-source: @image-url("../assets/images/icons/settings.svg");
@@ -2485,6 +2605,19 @@ export component PlayerPage inherits Rectangle {
                         // a hidden row contributes exactly nothing.
                         spacing: 0px;
 
+                        TrackItem {
+                            height: 64px;
+                            label: "Szukaj polskich napisów";
+                            secondary-label: "SubDL";
+                            clicked => { retry-polish-subtitles(); }
+                        }
+                        if manual-subdl-available : TrackItem {
+                            height: 64px;
+                            label: "Polskie · SubDL";
+                            secondary-label: "Synchronizacja niepotwierdzona";
+                            clicked => { use-manual-subdl(); }
+                        }
+
                         for sub-name[idx] in subtitles-tracks : Rectangle {
                             property <bool> matches-language:
                                 subtitle-track-languages[idx] == selected-subtitle-language;
@@ -2886,7 +3019,7 @@ export component PlayerPage inherits Rectangle {
                 HorizontalLayout {
                     spacing: 6px;
                     Text { text: @tr("PLAYER_COMPLETED" => "Completed"); color: Theme.text-muted; font-size: 15px; font-weight: 500; vertical-alignment: center; }
-                    Text { text: download-speed != "" ? round(stream-progress * 100.0) / 100.0 + " %" : "0 %"; color: Theme.surface-light; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                    Text { text: download-progress-known ? round(stream-progress * 100.0) / 100.0 + " %" : "—"; color: Theme.surface-light; font-size: 15px; font-weight: 700; vertical-alignment: center; }
                 }
             }
 
@@ -2933,7 +3066,7 @@ export component PlayerPage inherits Rectangle {
     if (controls-visible && show-next-video-popup && has-next-episode) : next-video-popup := PopupMenuSurface {
         x: parent.width - next-video-popup.width - 32px;
         y: parent.height - next-video-popup.height - 112px;
-        width: min(560px, parent.width - 64px);
+        width: min(446px, parent.width - 64px);
         height: 180px;
         background: Theme.card-background;
         border-radius: Theme.border-radius;
@@ -2946,7 +3079,7 @@ export component PlayerPage inherits Rectangle {
             spacing: 0px;
 
             Rectangle {
-                width: 150px;
+                width: 112px;
                 height: 100%;
                 background: Theme.overlay;
                 clip: true;

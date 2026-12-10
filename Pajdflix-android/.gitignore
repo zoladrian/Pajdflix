@@ -1,0 +1,11 @@
+.gradle/
+.kotlin/
+build/
+artifacts/
+native/target/
+__pycache__/
+local.properties
+*.apk
+app/src/main/jniLibs/arm64-v8a/*.so
+.idea/
+captures/

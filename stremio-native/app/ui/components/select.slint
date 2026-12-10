@@ -14,22 +14,27 @@ export component SelectField inherits Rectangle {
     in-out property <bool> open: false;
     in property <bool> enabled: true;
     in property <length> field-width: 15 * root.unit;
+    in property <length> bar-height: 2.75 * root.unit;
     in property <brush> surface-color: Theme.overlay-color;
     in property <bool> center-contents: false;
+    in property <length> label-font-size: root.unit;
+    in property <int> label-font-weight: 500;
+    in property <string> unknown-quality-label: "";
     callback toggle;
     callback opened;
     callback closed;
     callback selected(string);
 
     width: root.field-width;
-    height: 2.75 * root.unit;
+    height: root.bar-height;
     clip: true;
     border-radius: root.height / 2;
     background: root.surface-color;
     z: root.open ? 10000 : 0;
 
     pure function translate-option(val: string) -> string {
-        return val == "Side Rail" ? @tr("Side Rail") :
+        return val == "Auto" && root.unknown-quality-label != "" ? root.unknown-quality-label :
+               val == "Side Rail" ? @tr("Side Rail") :
                val == "Top Bar" ? @tr("Top Bar") :
                val == "Minimal" ? @tr("Minimal") :
                val == "Classic Home" ? @tr("Classic Home") :
@@ -158,8 +163,8 @@ export component SelectField inherits Rectangle {
                 text: root.value == "" ? translate-option(root.placeholder) : translate-option(root.value);
                 color: Theme.primary-foreground;
                 opacity: root.value == "" ? 0.6 : 1;
-                font-size: root.unit;
-                font-weight: 500;
+                font-size: root.label-font-size;
+                font-weight: root.label-font-weight;
                 vertical-alignment: center;
                 overflow: elide;
             }

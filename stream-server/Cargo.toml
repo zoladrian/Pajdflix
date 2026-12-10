@@ -9,6 +9,7 @@ members = [
     "stremio-runtime-stub",
     "updater-helper",
     "settings-gui",
+    "source-lab",
 ]
 
 [profile.release]

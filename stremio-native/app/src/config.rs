@@ -32,6 +32,7 @@ pub struct AppConfig {
     pub active_shader_preset: u8,
     #[serde(alias = "thumbfast_enabled")]
     pub thumbnail_previews_enabled: bool,
+    pub show_playback_diagnostics: bool,
     pub hover_trailer_previews_enabled: bool,
     /// How long the pointer must rest on a card before its trailer opens.
     pub hover_trailer_preview_delay_ms: u32,
@@ -39,8 +40,15 @@ pub struct AppConfig {
     pub download_bandwidth_limit_bps: u64,
     pub region: String,
     pub home_row_order: Vec<String>,
+    /// Empty means the shipped movie rows: horror, thriller, comedy, crime.
+    pub home_movie_genres: Vec<String>,
+    /// Empty means the single popular-series row, not genre rows.
+    pub home_series_genres: Vec<String>,
     pub children_recommendations: bool,
     pub preferred_polish_version: String,
+    pub playback_startup_mode: crate::startup_diagnostics::StartupMode,
+    pub torrent_health_candidates: usize,
+    pub playback_source_preference: stream_ranking::SourcePreference,
 }
 
 fn default_font_family() -> String {
@@ -167,14 +175,20 @@ impl Default for AppConfig {
             shaders_enabled: true,
             active_shader_preset: 0,
             thumbnail_previews_enabled: true,
+            show_playback_diagnostics: false,
             hover_trailer_previews_enabled: true,
             hover_trailer_preview_delay_ms: DEFAULT_HOVER_PREVIEW_DELAY_MS,
             onboarding_completed: false,
             download_bandwidth_limit_bps: 0,
             region: "US".to_owned(),
             home_row_order: Vec::new(),
+            home_movie_genres: Vec::new(),
+            home_series_genres: Vec::new(),
             children_recommendations: false,
             preferred_polish_version: "Napisy".to_owned(),
+            playback_startup_mode: crate::startup_diagnostics::StartupMode::default(),
+            torrent_health_candidates: 5,
+            playback_source_preference: stream_ranking::SourcePreference::default(),
         }
     }
 }
@@ -282,6 +296,8 @@ pub async fn init_config() {
     // Recommendation preferences belong to the selected local profile.
     config.children_recommendations = false;
     config.preferred_polish_version = "Napisy".to_owned();
+    config.home_movie_genres = Vec::new();
+    config.home_series_genres = Vec::new();
     if let Ok(profile_id) = crate::profiles::active_profile_id().await {
         if let Ok(Some(value)) = crate::profiles::setting(&profile_id, "preferred_polish_version").await {
             if matches!(value.as_str(), "Napisy" | "Lektor") { config.preferred_polish_version = value; }
@@ -289,6 +305,12 @@ pub async fn init_config() {
         match crate::profiles::setting(&profile_id, "children_recommendations").await {
             Ok(value) => config.children_recommendations = value.as_deref() == Some("true"),
             Err(error) => tracing::warn!(%error, "children_recommendations_load_failed"),
+        }
+        if let Ok(Some(value)) = crate::profiles::setting(&profile_id, "home_movie_genres").await {
+            config.home_movie_genres = crate::home_catalogs::parse_genre_setting(&value);
+        }
+        if let Ok(Some(value)) = crate::profiles::setting(&profile_id, "home_series_genres").await {
+            config.home_series_genres = crate::home_catalogs::parse_series_genre_setting(&value);
         }
     }
     let _ = APP_CONFIG.set(RwLock::new(config));

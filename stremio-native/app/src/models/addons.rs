@@ -35,6 +35,16 @@ const ADDON_ORDER_STORAGE_KEY: &str = "stremio-native-addon-order";
 const POLISH_ENGLISH_SUBTITLES: &str = "https://subsense.nepiraw.com/%7B%22languages%22%3A%5B%22pol%22%2C%22eng%22%5D%2C%22maxSubtitles%22%3A3%7D/manifest.json";
 
 /// Defaults for new and existing profiles; configured installations are preserved.
+const ADDITIONAL_STREAM_ADDONS: &[(&str, &str)] = &[
+    ("https://torrentsdb.com/manifest.json", "com.torrentsdb.addon"),
+    ("https://comet.feels.legal/manifest.json", "stremio.comet.fast"),
+    ("https://peerflix.mov/manifest.json", "com.keopps.peerflix"),
+    ("https://mediafusion.elfhosted.com/manifest.json", "stremio.addons.mediafusion|elfhosted"),
+    ("https://magnetio.peterdsp.dev/manifest.json", "com.magnetio.addon"),
+    ("https://torrentclaw.com/api/stremio/manifest.json", "com.torrentclaw.addon"),
+    // Public P2P configuration, without any service token.
+    ("https://stremthru.elfhosted.com/stremio/torz/eyJzdG9yZXMiOlt7ImMiOiJwMnAiLCJ0IjoiIn1dfQ/manifest.json", "com.elfhosted.stremthru.torz"),
+];
 const DEFAULT_ADDONS: &[&str] = &[
     "https://torrentio.strem.fun/manifest.json",
     "https://cinema.debrid.in/manifest.json",
@@ -61,11 +71,15 @@ pub fn install_default_addons(runtime: Arc<Runtime<DesktopEnv, AppModel>>) {
     };
     let missing = DEFAULT_ADDONS
         .iter()
-        .filter(|url| !installed.contains(**url))
+        .copied()
+        .chain(ADDITIONAL_STREAM_ADDONS.iter()
+            .filter(|(_, id)| !installed.iter().any(|existing| crate::addon_policy::same_addon_family(existing, id)))
+            .map(|(url, _)| *url))
+        .filter(|url| !installed.contains(*url))
         .filter(|url| {
-            **url != POLISH_ENGLISH_SUBTITLES || !installed.contains("com.subsense.nepiraw")
+            *url != POLISH_ENGLISH_SUBTITLES || !installed.contains("com.subsense.nepiraw")
         })
-        .map(|url| (*url).to_owned())
+        .map(str::to_owned)
         .collect::<Vec<_>>();
     if missing.is_empty() {
         return;
@@ -92,6 +106,26 @@ pub fn install_default_addons(runtime: Arc<Runtime<DesktopEnv, AppModel>>) {
             };
             match manifest {
                 Some(manifest) => {
+                    if manifest.behavior_hints.configuration_required {
+                        tracing::warn!(addon_id = %manifest.id, "default addon requires configuration");
+                        continue;
+                    }
+                    if runtime.model().ok().is_some_and(|model| {
+                        model.ctx.profile.addons.iter().any(|addon| {
+                            crate::addon_policy::same_addon_family(&addon.manifest.id, &manifest.id)
+                                || addon.transport_url == url
+                        })
+                    }) {
+                        continue;
+                    }
+                    if let Some((_, expected_id)) = ADDITIONAL_STREAM_ADDONS
+                        .iter()
+                        .find(|(url, _)| *url == manifest_url)
+                        && manifest.id != *expected_id
+                    {
+                        tracing::warn!(%manifest_url, "unexpected stream addon identity");
+                        continue;
+                    }
                     if manifest_url == POLISH_ENGLISH_SUBTITLES {
                         if manifest.id != "com.subsense.nepiraw" {
                             tracing::warn!(
@@ -148,11 +182,12 @@ async fn verify_polish_subtitles() -> anyhow::Result<()> {
         .ok_or_else(|| {
             anyhow::anyhow!("provider returned no Polish subtitle for validation title")
         })?;
-    crate::subtitle_download::local_source(
+    let sample = crate::subtitle_download::local_source(
         url,
         &crate::paths::get().root().join("cache/subtitles"),
     )
     .await?;
+    anyhow::ensure!(sample.replacements == 0, "provider returned damaged Polish subtitles");
     Ok(())
 }
 
@@ -388,55 +423,149 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         move |manifest_url| {
+            let trimmed = manifest_url.as_str().trim();
+            let normalized = crate::addon_policy::normalize_manifest_address(trimmed);
+            let Ok(url) = Url::parse(&normalized) else {
+                tracing::error!("addon_install_invalid_url");
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_error_message("Nieprawidłowy adres URL dodatku.".into());
+                }
+                return;
+            };
+            let host = url.host_str().unwrap_or_default().to_owned();
+            tracing::info!(%host, "addon_install_requested");
+            if url.scheme() != "https" && !(url.scheme() == "http" && host == "localhost") {
+                tracing::warn!(%host, "addon_install_refused_untrusted_url");
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_error_message("Dodatek można zainstalować tylko z HTTPS.".into());
+                }
+                return;
+            }
+            // Prefer the already-loaded catalog descriptor to avoid a second hang-prone fetch.
+            if let Ok(model) = runtime.model() {
+                let cached = model
+                    .remote_addons
+                    .catalog
+                    .iter()
+                    .find_map(|resource| match resource.content.as_ref() {
+                        Some(Loadable::Ready(addons)) => {
+                            addons.iter().find(|addon| addon.transport_url == url).cloned()
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        model
+                            .addon_details
+                            .remote_addon
+                            .as_ref()
+                            .and_then(|remote| match &remote.content {
+                                Loadable::Ready(descriptor) if descriptor.transport_url == url => {
+                                    Some(descriptor.clone())
+                                }
+                                _ => None,
+                            })
+                    });
+                if let Some(descriptor) = cached {
+                    // Dispatch takes the write lock on the same model.
+                    drop(model);
+                    if descriptor.manifest.behavior_hints.configuration_required {
+                        tracing::warn!(%host, "addon_install_requires_configuration");
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_error_message(
+                                "Ten dodatek wymaga najpierw konfiguracji (Configure), potem instalacji z nowego adresu manifestu.".into(),
+                            );
+                        }
+                        return;
+                    }
+                    tracing::info!(
+                        %host,
+                        addon_id = %descriptor.manifest.id,
+                        "addon_install_from_catalog_cache"
+                    );
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_error_message("".into());
+                        ui.set_loading(true);
+                    }
+                    runtime.dispatch(RuntimeAction {
+                        field: None,
+                        action: Action::Ctx(ActionCtx::InstallAddon(descriptor)),
+                    });
+                    let ui_weak = ui_weak.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_loading(false);
+                        }
+                    });
+                    return;
+                }
+            }
             if let Some(ui) = ui_weak.upgrade() {
+                ui.set_error_message("".into());
                 ui.set_loading(true);
             }
             let rt = runtime.clone();
-            let manifest_url = manifest_url.to_string();
             let ui_weak = ui_weak.clone();
             tokio::spawn(async move {
-                match Url::parse(&manifest_url) {
-                    Ok(url) => {
-                        let request = http::Request::get(url.as_str())
-                            .body(())
-                            .expect("request builder failed");
-                        match DesktopEnv::fetch::<(), stremio_core::types::addon::Manifest>(request)
-                            .await
-                        {
-                            Ok(manifest) => {
-                                let descriptor = Descriptor {
-                                    manifest,
-                                    transport_url: url,
-                                    flags: Default::default(),
-                                };
-                                rt.dispatch(RuntimeAction {
-                                    field: None,
-                                    action: Action::Ctx(ActionCtx::InstallAddon(descriptor)),
-                                });
-                            }
-                            Err(e) => {
-                                tracing::error!("Failed to fetch manifest: {:?}", e);
-                                let ui_weak = ui_weak.clone();
-                                let _ = slint::invoke_from_event_loop(move || {
-                                    if let Some(ui) = ui_weak.upgrade() {
-                                        ui.set_loading(false);
-                                        ui.set_error_message(
-                                            format!("Failed to fetch manifest: {:?}", e).into(),
-                                        );
-                                    }
-                                });
+                let request = http::Request::get(url.as_str())
+                    .body(())
+                    .expect("request builder failed");
+                let fetched = tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    DesktopEnv::fetch::<(), stremio_core::types::addon::Manifest>(request),
+                )
+                .await;
+                let finish = |ui_weak: slint::Weak<MainWindow>, ok: bool, message: String| {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(ui) = ui_weak.upgrade() {
+                            ui.set_loading(false);
+                            if !ok {
+                                ui.set_error_message(message.into());
                             }
                         }
-                    }
-                    Err(e) => {
-                        tracing::error!("Invalid manifest URL: {:?}", e);
-                        let ui_weak = ui_weak.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(ui) = ui_weak.upgrade() {
-                                ui.set_loading(false);
-                                ui.set_error_message("Invalid URL format".into());
-                            }
+                    });
+                };
+                match fetched {
+                    Ok(Ok(manifest)) => {
+                        if manifest.behavior_hints.configuration_required {
+                            tracing::warn!(%host, "addon_install_requires_configuration");
+                            finish(
+                                ui_weak,
+                                false,
+                                "Ten dodatek wymaga najpierw konfiguracji (Configure), potem instalacji z nowego adresu manifestu.".to_owned(),
+                            );
+                            return;
+                        }
+                        tracing::info!(
+                            %host,
+                            addon_id = %manifest.id,
+                            "addon_install_manifest_fetched"
+                        );
+                        let descriptor = Descriptor {
+                            manifest,
+                            transport_url: url,
+                            flags: Default::default(),
+                        };
+                        rt.dispatch(RuntimeAction {
+                            field: None,
+                            action: Action::Ctx(ActionCtx::InstallAddon(descriptor)),
                         });
+                        finish(ui_weak, true, String::new());
+                    }
+                    Ok(Err(error)) => {
+                        tracing::error!(%host, "addon_install_manifest_fetch_failed");
+                        finish(
+                            ui_weak,
+                            false,
+                            format!("Nie udało się pobrać manifestu dodatku: {error}"),
+                        );
+                    }
+                    Err(_) => {
+                        tracing::error!(%host, "addon_install_manifest_timeout");
+                        finish(
+                            ui_weak,
+                            false,
+                            "Pobieranie manifestu dodatku przekroczyło 12 s. Sprawdź adres i sieć.".to_owned(),
+                        );
                     }
                 }
             });
@@ -624,19 +753,34 @@ pub fn setup(
         }
     });
 
-    ui.on_configure_addon(move |configuration_url| {
-        let Ok(configuration_url) = Url::parse(configuration_url.as_str()) else {
-            tracing::warn!("refused invalid addon configuration URL");
-            return;
-        };
-        if configuration_url.scheme() != "https"
-            && configuration_url.host_str() != Some("localhost")
-        {
-            tracing::warn!("refused untrusted addon configuration URL");
-            return;
-        }
-        if let Err(error) = open::that(configuration_url.as_str()) {
-            tracing::error!(%error, "failed to open addon configuration");
+    ui.on_configure_addon({
+        let ui_weak = ui_weak.clone();
+        move |configuration_url| {
+            tracing::info!(%configuration_url, "addon_configure_requested");
+            let Ok(configuration_url) = Url::parse(configuration_url.as_str()) else {
+                tracing::warn!(%configuration_url, "refused invalid addon configuration URL");
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_error_message("Nieprawidłowy adres konfiguracji dodatku.".into());
+                }
+                return;
+            };
+            if configuration_url.scheme() != "https"
+                && configuration_url.host_str() != Some("localhost")
+            {
+                tracing::warn!(%configuration_url, "refused untrusted addon configuration URL");
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_error_message("Konfiguracja dodatku tylko przez HTTPS.".into());
+                }
+                return;
+            }
+            if let Err(error) = open::that(configuration_url.as_str()) {
+                tracing::error!(%error, %configuration_url, "failed to open addon configuration");
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_error_message(
+                        format!("Nie udało się otworzyć konfiguracji dodatku: {error}").into(),
+                    );
+                }
+            }
         }
     });
 

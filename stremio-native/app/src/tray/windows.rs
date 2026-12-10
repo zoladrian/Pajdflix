@@ -24,7 +24,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWL_EXSTYLE, GWLP_WNDPROC,
@@ -47,6 +48,7 @@ const TRAY_ICON_ID: u32 = 1;
 /// harmless to accept.
 const NIN_SELECT: u32 = WM_USER;
 const NIN_KEYSELECT: u32 = WM_USER + 1;
+const NIN_BALLOONUSERCLICK: u32 = WM_USER + 5;
 /// The gap kept between the popup and both the cursor and the monitor edges.
 const EDGE_MARGIN: i32 = 8;
 /// The icon resource embedded by `build.rs` through `winres`.
@@ -61,6 +63,7 @@ thread_local! {
     static PREVIOUS_PANEL_WNDPROC: Cell<WNDPROC> = const { Cell::new(None) };
     /// Kept so the icon can be re-created when Explorer restarts.
     static TRAY_ICON: Cell<Option<HICON>> = const { Cell::new(None) };
+    static TRAY_HOST: Cell<Option<HWND>> = const { Cell::new(None) };
 }
 
 pub(super) struct Tray {
@@ -104,6 +107,7 @@ pub(super) fn create(actions: TrayActions) -> anyhow::Result<Tray> {
     }
 
     PANEL.with(|slot| *slot.borrow_mut() = Some(panel.clone_strong()));
+    TRAY_HOST.with(|slot| slot.set(Some(host)));
     Ok(Tray { panel, host })
 }
 
@@ -120,11 +124,37 @@ impl Drop for Tray {
             destroy_host_window(self.host);
         }
         TRAY_ICON.with(|slot| slot.set(None));
+        TRAY_HOST.with(|slot| slot.set(None));
         PANEL.with(|slot| *slot.borrow_mut() = None);
     }
 }
 
 impl TrayView {
+    pub(super) fn show_episode_alert(&self, message: &str) {
+        let Some(host) = TRAY_HOST.with(Cell::get) else {
+            return;
+        };
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: host,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO,
+            ..Default::default()
+        };
+        for (dest, value) in data.szInfoTitle.iter_mut().zip("Pajdflix".encode_utf16()) {
+            *dest = value;
+        }
+        let limit = data.szInfo.len() - 1;
+        for (dest, value) in data.szInfo[..limit].iter_mut().zip(message.encode_utf16()) {
+            *dest = value;
+        }
+        // The event-loop thread owns the tray host and the notification data.
+        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+            tracing::warn!("could not show the episode notification in the Windows tray");
+        }
+    }
+
     pub(super) fn set_update_state(&self, state: i32) {
         if let Some(panel) = self.0.upgrade() {
             panel.set_update_state(state);
@@ -283,6 +313,13 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> LRESULT {
     if msg == TRAY_CALLBACK_MESSAGE {
         let event = lparam.0 as u32;
+        if event == NIN_BALLOONUSERCLICK {
+            let panel = PANEL.with(|slot| slot.borrow().as_ref().map(ComponentHandle::clone_strong));
+            if let Some(panel) = panel {
+                panel.invoke_open_window();
+            }
+            return LRESULT(0);
+        }
         if matches!(
             event,
             WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT

@@ -1,0 +1,10 @@
+{
+  "cases": [
+    { "kind": "series", "id": "tt1475582:1:3", "name": "Sherlock S01E03" },
+    { "kind": "series", "id": "tt0944947:2:1", "name": "Game of Thrones S02E01" },
+    { "kind": "series", "id": "tt14452776:2:5", "name": "The Bear S02E05" },
+    { "kind": "series", "id": "tt4574334:3:5", "name": "Stranger Things S03E05" },
+    { "kind": "series", "id": "tt2861424:2:4", "name": "Rick and Morty S02E04" },
+    { "kind": "series", "id": "tt0106179:1:3", "name": "The X-Files S01E03" }
+  ]
+}

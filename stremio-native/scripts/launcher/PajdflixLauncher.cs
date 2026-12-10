@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 internal static class PajdflixLauncher
@@ -21,12 +22,17 @@ internal static class PajdflixLauncher
     {
         try
         {
-            const string prefix = "PajdflixSourceTime=";
+            // build.rs may stamp either brand prefix; both encode the same UTC epoch ms.
+            string[] prefixes = { "PajdflixSourceTime=", "SarnflixSourceTime=" };
             string comment = FileVersionInfo.GetVersionInfo(path).Comments;
-            long milliseconds;
-            if (comment != null && comment.StartsWith(prefix, StringComparison.Ordinal)
-                && Int64.TryParse(comment.Substring(prefix.Length), out milliseconds))
-                return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(milliseconds);
+            if (comment == null) return null;
+            foreach (string prefix in prefixes)
+            {
+                long milliseconds;
+                if (comment.StartsWith(prefix, StringComparison.Ordinal)
+                    && Int64.TryParse(comment.Substring(prefix.Length), out milliseconds))
+                    return new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(milliseconds);
+            }
         }
         catch (Exception) { /* Older or incomplete build metadata: use file time. */ }
         return null;
@@ -45,6 +51,51 @@ internal static class PajdflixLauncher
         catch (UnauthorizedAccessException) { return false; }
     }
 
+    [DllImport("iphlpapi.dll")]
+    private static extern uint GetExtendedTcpTable(IntPtr table, ref int size,
+        [MarshalAs(UnmanagedType.Bool)] bool sort, int addressFamily, int tableClass, uint reserved);
+
+    private static int? FindGuiProcess()
+    {
+        const int ipv4 = 2;
+        const int ownerPidListeners = 3;
+        const uint insufficientBuffer = 122;
+        const int rowSize = 24;
+        const int loopback = 0x0100007f;
+        const int guiPort = 35984;
+        const int maintenancePort = 35985;
+        int size = 0;
+        if (GetExtendedTcpTable(IntPtr.Zero, ref size, false, ipv4, ownerPidListeners, 0) != insufficientBuffer)
+            return null;
+
+        // The table can grow between calls. Retry once if Windows requests a larger buffer.
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            IntPtr table = Marshal.AllocHGlobal(size);
+            try
+            {
+                uint result = GetExtendedTcpTable(table, ref size, false, ipv4, ownerPidListeners, 0);
+                if (result == insufficientBuffer) continue;
+                if (result != 0) return null;
+                int count = Marshal.ReadInt32(table);
+                int? guiPid = null;
+                int? maintenancePid = null;
+                for (int index = 0; index < count; index++)
+                {
+                    IntPtr row = IntPtr.Add(table, sizeof(int) + index * rowSize);
+                    if (Marshal.ReadInt32(row, 4) != loopback) continue;
+                    int port = (Marshal.ReadByte(row, 8) << 8) | Marshal.ReadByte(row, 9);
+                    if (port == guiPort) guiPid = Marshal.ReadInt32(row, 20);
+                    if (port == maintenancePort) maintenancePid = Marshal.ReadInt32(row, 20);
+                }
+                // A cache helper may reserve the GUI port during an offline scan.
+                return guiPid == maintenancePid ? null : guiPid;
+            }
+            finally { Marshal.FreeHGlobal(table); }
+        }
+        return null;
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -57,11 +108,12 @@ internal static class PajdflixLauncher
             File.WriteAllText(Path.Combine(directory, "last-selection.txt"), DateTime.UtcNow.ToString("o") + Environment.NewLine + selected);
             if (args.Length == 1 && args[0] == "--resolve-only") return 0;
 
-            foreach (var process in Process.GetProcessesByName("stremio-native"))
+            int? guiPid = FindGuiProcess();
+            if (guiPid.HasValue)
             {
-                using (process)
+                try
                 {
-                    try
+                    using (var process = Process.GetProcessById(guiPid.Value))
                     {
                         string running = process.MainModule.FileName;
                         if (running.StartsWith(Path.Combine(repository, "target") + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
@@ -72,9 +124,10 @@ internal static class PajdflixLauncher
                             return 2;
                         }
                     }
-                    catch (System.ComponentModel.Win32Exception) { }
-                    catch (InvalidOperationException) { }
                 }
+                catch (ArgumentException) { /* The previous instance exited. */ }
+                catch (System.ComponentModel.Win32Exception) { }
+                catch (InvalidOperationException) { }
             }
 
             Process.Start(new ProcessStartInfo(selected) { WorkingDirectory = Path.GetDirectoryName(selected), UseShellExecute = true });

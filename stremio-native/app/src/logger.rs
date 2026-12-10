@@ -1,4 +1,5 @@
 use std::io::Write;
+use anyhow::Context;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 use tracing_subscriber::prelude::*;
 
@@ -17,6 +18,12 @@ pub struct LoggerGuards {
     _chrome_guard: Option<tracing_chrome::FlushGuard>,
 }
 
+impl Drop for LoggerGuards {
+    fn drop(&mut self) {
+        crate::startup_diagnostics::flush();
+    }
+}
+
 pub fn init_logger(profile: &ProfileConfig, paths: &AppPaths) -> anyhow::Result<LoggerGuards> {
     let log_path = paths.logs().join("stremio.log");
     // Keep cleanup evidence across restarts, bounded to two 20 MiB logs.
@@ -25,7 +32,8 @@ pub fn init_logger(profile: &ProfileConfig, paths: &AppPaths) -> anyhow::Result<
         let _ = std::fs::remove_file(&previous);
         std::fs::rename(&log_path, previous)?;
     }
-    let log_file = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
+    let log_file = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)
+        .with_context(|| format!("could not open application log {}", log_path.display()))?;
     let (file_writer, file_guard) = tracing_appender::non_blocking(log_file);
 
     #[cfg(any(debug_assertions, feature = "profiling"))]

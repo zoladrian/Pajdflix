@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{Arc, LazyLock, Mutex, OnceLock},
     time::Duration,
 };
@@ -6,6 +7,7 @@ use std::{
 use moka::future::Cache;
 use reqwest::Client;
 use serde::Deserialize;
+use slint::Model;
 
 use crate::MainWindow;
 
@@ -26,6 +28,10 @@ static RATINGS_CACHE: LazyLock<Cache<String, Arc<MediaRatings>>> = LazyLock::new
 
 static CURRENT_MEDIA_ID: OnceLock<Mutex<String>> = OnceLock::new();
 
+/// Last Rotten Tomatoes value shown on home posters, keyed by media id.
+static POSTER_EXTRAS: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 #[derive(Clone, Debug, Default)]
 pub struct MediaRatings {
     pub rotten_tomatoes: Option<String>,
@@ -33,6 +39,130 @@ pub struct MediaRatings {
     pub letterboxd: Option<String>,
     pub anilist: Option<String>,
     pub kitsu: Option<String>,
+}
+
+/// Cached RT score for catalog posters (Metacritic / Letterboxd stay off posters).
+pub fn cached_poster_rt(media_id: &str) -> String {
+    POSTER_EXTRAS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(media_id).cloned())
+        .unwrap_or_default()
+}
+
+fn remember_poster_rt(media_id: &str, rt: &str) {
+    if rt.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = POSTER_EXTRAS.lock() {
+        map.insert(media_id.to_owned(), rt.to_owned());
+    }
+}
+
+/// Fill Rotten Tomatoes on visible Board posters (IMDb already comes from the catalog).
+/// Poster overlay shows at most IMDb + RT — no Metacritic / Letterboxd / AniList.
+pub fn enrich_board_posters(ui_weak: slint::Weak<MainWindow>) {
+    let Some(ui) = ui_weak.upgrade() else {
+        return;
+    };
+    let sections = ui.get_board_sections();
+    let mut jobs = Vec::new();
+    for section_index in 0..sections.row_count() {
+        let Some(section) = sections.row_data(section_index) else {
+            continue;
+        };
+        if section.is_continue_watching {
+            continue;
+        }
+        for card_index in 0..section.items.row_count().min(14) {
+            let Some(card) = section.items.row_data(card_index) else {
+                continue;
+            };
+            if card.title.is_empty() || card.id.is_empty() {
+                continue;
+            }
+            let cached_rt = cached_poster_rt(card.id.as_str());
+            if !cached_rt.is_empty() || !card.rt_rating.is_empty() {
+                continue;
+            }
+            let year = card
+                .description
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .take(4)
+                .collect::<String>();
+            jobs.push((
+                card.id.to_string(),
+                card.title.to_string(),
+                (year.len() == 4).then_some(year),
+                card.media_type.as_str() == "series",
+            ));
+        }
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    jobs.truncate(24);
+    tokio::spawn(async move {
+        for (media_id, title, year, is_series) in jobs {
+            let ratings = load_poster_ratings(&title, year.as_deref(), is_series).await;
+            let rt = ratings.rotten_tomatoes.clone().unwrap_or_default();
+            remember_poster_rt(&media_id, &rt);
+            if rt.is_empty() {
+                continue;
+            }
+            let weak = ui_weak.clone();
+            let media_id_ui = media_id.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(ui) = weak.upgrade() {
+                    patch_board_card_rt(&ui, &media_id_ui, &rt);
+                }
+            });
+        }
+    });
+}
+
+async fn load_poster_ratings(
+    title: &str,
+    year: Option<&str>,
+    is_series: bool,
+) -> MediaRatings {
+    let cache_key = format!("poster-rt:{title}:{}:{is_series}", year.unwrap_or(""));
+    if let Some(cached) = RATINGS_CACHE.get(&cache_key).await {
+        return (*cached).clone();
+    }
+    let rt_res = fetch_rotten_tomatoes_rating(title, year, is_series).await;
+    let ratings = MediaRatings {
+        rotten_tomatoes: rt_res,
+        ..MediaRatings::default()
+    };
+    RATINGS_CACHE
+        .insert(cache_key, Arc::new(ratings.clone()))
+        .await;
+    ratings
+}
+
+fn patch_board_card_rt(ui: &MainWindow, media_id: &str, rt: &str) {
+    let sections = ui.get_board_sections();
+    for section_index in 0..sections.row_count() {
+        let Some(section) = sections.row_data(section_index) else {
+            continue;
+        };
+        for card_index in 0..section.items.row_count() {
+            let Some(mut card) = section.items.row_data(card_index) else {
+                continue;
+            };
+            if card.id.as_str() != media_id {
+                continue;
+            }
+            if !rt.is_empty() && card.rt_rating.as_str() != rt {
+                card.rt_rating = rt.into();
+                // Keep Metacritic off catalog posters (detail page still loads its own sources).
+                card.metacritic_rating = "".into();
+                section.items.set_row_data(card_index, card);
+            }
+        }
+    }
 }
 
 pub fn clear_current_media() {

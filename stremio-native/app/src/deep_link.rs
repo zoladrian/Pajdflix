@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use core_env::DesktopEnv;
 use percent_encoding::percent_decode_str;
+use slint::ComponentHandle;
 use stremio_core::{
     models::{
         calendar::YearMonthDate,
@@ -105,8 +106,20 @@ pub fn handle(
             media_id,
             video_id,
         } => {
-            open_details(ui, runtime, navigation, media_type, media_id, video_id);
+            let probe = match (media_type.as_str(), video_id.as_deref()) {
+                ("movie", None) | ("series", Some(_)) =>
+                    crate::startup_diagnostics::autoplay_probe_settings(&media_id, video_id.as_deref()),
+                _ => None,
+            };
+            if probe.is_some() && navigation.is_player_visible() {
+                ui.invoke_player_close();
+            }
+            open_details(ui, runtime, navigation, media_type, media_id.clone(), video_id.clone());
             show_window(ui);
+            if let Some(settings) = probe {
+                tracing::info!(run_label = %settings.0, %media_id, discovery_timeout_ms = settings.1, "playback_probe_open");
+                poll_playback_probe(ui.as_weak(), navigation.clone(), runtime.clone(), media_id, video_id, settings, std::time::Instant::now());
+            }
         }
         DeepLink::Search(query) => {
             ui.invoke_global_search_submitted(query.into());
@@ -160,6 +173,50 @@ pub fn handle(
             show_window(ui);
         }
     }
+}
+
+fn poll_playback_probe(
+    ui: slint::Weak<MainWindow>,
+    navigation: NavigationController,
+    runtime: Arc<Runtime<DesktopEnv, AppModel>>,
+    media_id: String,
+    video_id: Option<String>,
+    settings: (String, u64),
+    started: std::time::Instant,
+) {
+    use std::time::Duration;
+
+    slint::Timer::single_shot(Duration::from_millis(250), move || {
+        let Some(window) = ui.upgrade() else { return };
+        if !window.get_show_details() || navigation.details_presentation(&media_id).is_none()
+            || crate::startup_diagnostics::autoplay_probe_settings(&media_id, video_id.as_deref()).as_ref() != Some(&settings)
+        {
+            return;
+        }
+        let (run_label, discovery_timeout_ms) = &settings;
+        let discovery_ms = started.elapsed().as_millis() as u64;
+        let episode_ready = video_id.as_deref().is_none_or(|episode| {
+            runtime.model().ok().is_some_and(|model| {
+                model.meta_details.selected.as_ref().is_some_and(|selected| {
+                    selected.meta_path.id == media_id
+                        && selected.stream_path.as_ref().is_some_and(|path| path.id == episode)
+                })
+            })
+        });
+        if episode_ready && !window.get_details_loading() && window.get_detail_can_watch() {
+            tracing::info!(%run_label, %media_id, discovery_ms, "playback_probe_watch");
+            window.invoke_play_best_stream();
+        } else if discovery_ms >= *discovery_timeout_ms {
+            let details_loading = window.get_details_loading();
+            let stream_loading_count = window.get_detail_stream_loading_count();
+            let can_watch = window.get_detail_can_watch();
+            let pending = !episode_ready || details_loading || stream_loading_count > 0;
+            tracing::info!(%run_label, %media_id, discovery_ms, pending, episode_ready,
+                details_loading, stream_loading_count, can_watch, "playback_probe_no_playable_source");
+        } else {
+            poll_playback_probe(ui, navigation, runtime, media_id, video_id, settings, started);
+        }
+    });
 }
 
 fn parse_command(command: AppCommand) -> anyhow::Result<DeepLink> {
@@ -449,6 +506,10 @@ fn open_details(
     media_id: String,
     video_id: Option<String>,
 ) {
+    if media_type == "series" && let Some(episode) = video_id.as_deref() {
+        crate::models::details::open_episode_details(ui, runtime, navigation, &media_id, episode);
+        return;
+    }
     open_details_route(ui, runtime, navigation, &media_id);
     load_meta_details_for_video(runtime, media_id, Some(media_type), video_id);
 }
@@ -459,7 +520,11 @@ fn open_player(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     navigation: &NavigationController,
     player: PlayerDeepLink,
-) {
+) -> bool {
+    let rejected = crate::preferred_source::release_rejected(&player.selected);
+    if rejected && navigation.is_player_visible() {
+        return false;
+    }
     if let (Some(media_type), Some(media_id)) = (&player.media_type, &player.media_id) {
         open_details(
             ui,
@@ -469,6 +534,10 @@ fn open_player(
             media_id.clone(),
             player.video_id.clone(),
         );
+    }
+    if rejected {
+        ui.set_error_message("To wydanie zostało odrzucone. Wybierz inne źródło.".into());
+        return false;
     }
 
     let initial_library_title = runtime.model().ok().and_then(|model| {
@@ -498,6 +567,7 @@ fn open_player(
     ui.set_player_loading(true);
     ui.set_player_buffering(false);
     ui.set_player_buffering_percent(0.0);
+    ui.set_player_startup_download(Default::default());
     ui.set_player_controls_visible(true);
     ui.set_player_is_series(player.media_type.as_deref() == Some("series"));
     ui.set_player_seasons(Default::default());
@@ -512,6 +582,7 @@ fn open_player(
         field: None,
         action: Action::Load(ActionLoad::Player(Box::new(player.selected))),
     });
+    true
 }
 
 /// Open the exact stream persisted for a library/Continue Watching item.
@@ -523,7 +594,7 @@ pub(crate) fn open_saved_stream(
     runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
     navigation: &NavigationController,
     item: StreamsItem,
-) {
+) -> bool {
     let media_type = item.r#type;
     let media_id = item.meta_id;
     let video_id = item.video_id;
@@ -552,7 +623,7 @@ pub(crate) fn open_saved_stream(
             media_id: Some(media_id),
             video_id: Some(video_id),
         },
-    );
+    )
 }
 
 fn show_window(ui: &MainWindow) {

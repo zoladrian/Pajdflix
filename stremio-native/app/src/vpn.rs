@@ -183,8 +183,9 @@ async fn ensure_not_seeding() -> anyhow::Result<()> {
         .read()
         .ok()
         .and_then(|state| state.clone());
+    // Stream-server gone (startup/shutdown) is not evidence of seeding.
     let Some(state) = state else {
-        anyhow::bail!(SEEDING_BLOCKED);
+        return Ok(());
     };
     if state.engine.seeding_enabled() || state.download_engine.seeding_enabled() {
         anyhow::bail!(SEEDING_BLOCKED);
@@ -229,6 +230,13 @@ fn show_error(weak: slint::Weak<crate::MainWindow>, message: &'static str) {
 }
 
 pub fn install(ui: &crate::MainWindow) -> anyhow::Result<()> {
+    stream_server::torrent_admission::install_preview(Arc::new(|hash| Box::pin(async move {
+        anyhow::ensure!(
+            core_env::vpn_policy::gate(hash.as_deref()) == core_env::vpn_policy::VpnGate::None,
+            "Torrent is not eligible for a background preview"
+        );
+        ensure_not_seeding().await
+    })))?;
     let weak = ui.as_weak();
     stream_server::torrent_admission::install(Arc::new(move |hash| {
         let weak = weak.clone();

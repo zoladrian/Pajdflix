@@ -1,0 +1,159 @@
+import { ScrollView } from "std-widgets.slint";
+import { ButtonSurface } from "button.slint";
+import { Theme } from "../theme.slint";
+
+export struct StartupSourceRow {
+    release: string,
+    connection: string,
+    current: bool,
+    file-label: string,
+    file-fraction: float,
+    http-label: string,
+    http-fraction: float,
+}
+
+component TransferBar inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <float> fraction;
+    in property <brush> fill;
+    spacing: 4px;
+
+    HorizontalLayout {
+        Text {
+            text: root.label;
+            color: Theme.text-secondary;
+            font-size: 12px;
+        }
+        Text {
+            text: root.value;
+            color: Theme.text-primary;
+            font-size: 12px;
+            horizontal-alignment: right;
+        }
+    }
+
+    Rectangle {
+        height: 5px;
+        border-radius: 2.5px;
+        background: Theme.divider;
+
+        Rectangle {
+            x: 0px;
+            width: parent.width * root.fraction;
+            height: parent.height;
+            border-radius: 2.5px;
+            background: root.fill;
+        }
+    }
+}
+
+export component StartupSourcePanel inherits Rectangle {
+    in property <[StartupSourceRow]> sources;
+    in property <string> scale;
+    callback close();
+    border-radius: 14px;
+    border-width: 1px;
+    border-color: Theme.divider;
+    background: Theme.modal-background;
+    clip: true;
+
+    // Keep clicks on the chart from reaching the player behind it.
+    TouchArea {}
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Text {
+                text: "Źródła i transfer";
+                color: Theme.text-primary;
+                font-size: 17px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+
+            ButtonSurface {
+                width: 32px;
+                height: 32px;
+                border-radius: 8px;
+                background: self.has-hover ? Theme.overlay-hover : transparent;
+                accessible-name: "Zamknij wykresy";
+                clicked => { root.close(); }
+
+                Text {
+                    text: "×";
+                    color: Theme.text-primary;
+                    font-size: 22px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        if (root.sources.length == 0) : Text {
+            text: "Czekam na pierwsze źródło.";
+            color: Theme.text-secondary;
+            font-size: 13px;
+            vertical-alignment: top;
+        }
+
+        if (root.sources.length > 0) : Text {
+            text: root.scale == "" ? "— oznacza brak pomiaru"
+                : "Skala 0 – " + root.scale + "  ·  — oznacza brak pomiaru";
+            color: Theme.text-secondary;
+            font-size: 12px;
+        }
+
+        if (root.sources.length > 0) : ScrollView {
+            horizontal-scrollbar-policy: always-off;
+            viewport-width: self.width;
+
+            VerticalLayout {
+                padding-right: 12px;
+                spacing: 10px;
+
+                for source in root.sources : Rectangle {
+                    border-radius: 10px;
+                    background: Theme.overlay;
+
+                    VerticalLayout {
+                        padding: 10px;
+                        spacing: 6px;
+
+                        Text {
+                            text: source.release;
+                            color: Theme.text-primary;
+                            font-size: 13px;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                            max-height: 34px;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: (source.current ? "Bieżące · " : "") + source.connection;
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                        TransferBar {
+                            label: "Dane pliku w cache P2P";
+                            value: source.file-label;
+                            fraction: source.file-fraction;
+                            fill: Theme.primary-accent;
+                        }
+                        TransferBar {
+                            label: "Przesłano do odtwarzacza";
+                            value: source.http-label;
+                            fraction: source.http-fraction;
+                            fill: Theme.secondary-accent;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

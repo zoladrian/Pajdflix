@@ -35,6 +35,7 @@ pub struct ThumbnailConfig {
     pub max_source_attempts: u8,
     pub max_request_attempts: u8,
     pub retry_delay: Duration,
+    pub internal_stream_probe: bool,
 }
 
 impl Default for ThumbnailConfig {
@@ -51,6 +52,7 @@ impl Default for ThumbnailConfig {
             max_source_attempts: 2,
             max_request_attempts: 2,
             retry_delay: Duration::from_millis(250),
+            internal_stream_probe: false,
         }
     }
 }
@@ -407,6 +409,9 @@ fn configure_client(client: &MpvClient, config: &ThumbnailConfig) -> Result<(), 
     for (name, value) in options {
         client.set_option(name, value)?;
     }
+    if config.internal_stream_probe {
+        client.set_option("http-header-fields", "enginefs-prio: 255")?;
+    }
     Ok(())
 }
 
@@ -708,7 +713,7 @@ fn process_request(
         return;
     }
 
-    if uses_fast_stage(source_duration) {
+    if !config.internal_stream_probe && uses_fast_stage(source_duration) {
         if !perform_seek_and_capture(
             client,
             shared,
@@ -836,7 +841,7 @@ fn seek_and_capture_once(
     if !is_request_current(shared, versioned.revision) {
         return RequestAttempt::Cancelled;
     }
-    match capture_frame(client, versioned.request, seconds, rotation, quality) {
+    match capture_frame(client, versioned.request, seconds, rotation, quality, config.internal_stream_probe) {
         Ok(frame) if is_request_current(shared, versioned.revision) => {
             RequestAttempt::Captured(frame)
         }
@@ -926,6 +931,7 @@ fn capture_frame(
     requested_seconds: f64,
     rotation: u16,
     quality: ThumbnailQuality,
+    require_position: bool,
 ) -> Result<ThumbnailFrame, ThumbnailUnavailableReason> {
     let result = client
         .command_result(&["screenshot-raw", "video", "rgba"])
@@ -934,11 +940,14 @@ fn capture_frame(
         parse_screenshot(result.as_node()).map_err(ThumbnailUnavailableReason::InvalidFrame)?;
     let (width, height, rgba) = rotate_rgba(raw.width, raw.height, raw.rgba, rotation)
         .map_err(ThumbnailUnavailableReason::InvalidFrame)?;
-    let decoded_seconds = client
+    let reported_position = client
         .get_double("time-pos")
         .ok()
-        .filter(|value| value.is_finite())
-        .unwrap_or(requested_seconds);
+        .filter(|value| value.is_finite());
+    if require_position && reported_position.is_none() {
+        return Err(ThumbnailUnavailableReason::InvalidFrame("missing decoded frame position".to_owned()));
+    }
+    let decoded_seconds = reported_position.unwrap_or(requested_seconds);
     Ok(ThumbnailFrame {
         generation: request.generation,
         request_id: request.request_id,

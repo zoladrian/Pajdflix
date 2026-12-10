@@ -19,7 +19,7 @@ pub fn preferred_track<'a>(
             let language = language_key(language?);
             let priority = if language == preferred {
                 0
-            } else if language == "eng" {
+            } else if language == "eng" && preferred != "pol" {
                 1
             } else {
                 return None;
@@ -41,9 +41,10 @@ mod tests {
     }
 
     #[test]
-    fn english_is_used_when_polish_is_missing() {
+    fn polish_preference_waits_for_polish_and_preserves_other_language_fallbacks() {
         let tracks = [(0, Some("spa"), true), (1, Some("en_US"), false)];
-        assert_eq!(preferred_track(tracks.into_iter(), "pol"), Some(1));
+        assert_eq!(preferred_track(tracks.into_iter(), "pol"), None);
+        assert_eq!(preferred_track(tracks.into_iter(), "fra"), Some(1));
         assert_eq!(
             preferred_track([(0, Some("spa"), true)].into_iter(), "pol"),
             None

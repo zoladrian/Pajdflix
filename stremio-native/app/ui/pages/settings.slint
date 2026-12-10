@@ -13,6 +13,7 @@ import { ProfileManager } from "../components/profile_manager.slint";
 import { IntegrationsManager } from "../components/integrations_manager.slint";
 import { OperationsManager } from "../components/operations_manager.slint";
 import { HotkeyEditor, HotkeyItem } from "../components/hotkey_editor.slint";
+import { ChipOption } from "../components/types.slint";
 
 export struct OmniphonyAudioSettings {
     headphones: bool,
@@ -206,6 +207,7 @@ export component SettingsPage inherits Rectangle {
     in-out property <string> subtitles-offset: "5";
     in-out property <string> seek-duration: "10";
     in-out property <bool> pause-on-minimize: false;
+    in property <bool> playback-diagnostics: false;
     in-out property <bool> quit-on-close: true;
     in property <bool> export-loading: false;
     in property <int> export-state: 0;
@@ -242,7 +244,15 @@ export component SettingsPage inherits Rectangle {
     in-out property <bool> ass-subtitles-styling: false;
     in-out property <string> audio-language: "English";
     in property <string> preferred-polish-version: "Napisy";
+    in property <string> playback-startup-mode: "Szybki (25 s bez postępu)";
+    in property <string> playback-source-preference: "Automatycznie";
+    in property <[ChipOption]> home-genres;
+    in property <[ChipOption]> home-series-genres;
     callback change-polish-version(string);
+    callback change-playback-startup-mode(string);
+    callback change-playback-source-preference(string);
+    callback toggle-home-genre(string);
+    callback toggle-home-series-genre(string);
     private property <bool> polish-version-open: false;
     in-out property <string> spatial-audio-mode: "Disabled";
     in property <string> spatial-audio-status: "Spatial audio disabled";
@@ -285,6 +295,7 @@ export component SettingsPage inherits Rectangle {
     callback change-torrent-profile(string);
     callback change-hardware-acceleration(bool);
     callback change-thumbnail-previews(bool);
+    callback change-playback-diagnostics(bool);
     callback clear-search-history;
     callback shutdown-server;
     callback change-seeding-enabled(bool);
@@ -542,9 +553,10 @@ export component SettingsPage inherits Rectangle {
                     SettingsOption {
                         unit: root.unit;
                         label: @tr("SETTINGS_DISCORD" => "Show watching activity on Discord");
-                        description: @tr("Show what you are watching in your Discord profile.");
+                        description: @tr("Requires the Discord desktop app and activity sharing enabled in Discord.");
                         ToggleSwitch {
                             unit: root.unit;
+                            accessible-name: @tr("SETTINGS_DISCORD" => "Show watching activity on Discord");
                             checked: root.discord-rpc-enabled;
                             toggled => { root.change-discord-rpc-enabled(self.checked); }
                         }
@@ -1393,6 +1405,17 @@ export component SettingsPage inherits Rectangle {
                     }
                     SettingsOption {
                         unit: root.unit;
+                        label: @tr("Show playback diagnostics");
+                        description: @tr("Show source, connection and transfer details in the player.");
+                        ToggleSwitch {
+                            unit: root.unit;
+                            accessible-name: @tr("Show playback diagnostics");
+                            checked: root.playback-diagnostics;
+                            toggled => { root.change-playback-diagnostics(self.checked); }
+                        }
+                    }
+                    SettingsOption {
+                        unit: root.unit;
                         label: @tr("SETTINGS_ASS_SUBTITLES_STYLING" => "Style ASS subtitles");
                         ToggleSwitch {
                             unit: root.unit;
@@ -1484,6 +1507,32 @@ export component SettingsPage inherits Rectangle {
                     }
                     SettingsOption {
                         unit: root.unit;
+                        label: "Tryb startu odtwarzania";
+                        description: root.playback-startup-mode == "Jedno źródło (5 min)"
+                            ? "Bez automatycznej zmiany źródła. Zmiana trybu obowiązuje przy następnym odtworzeniu."
+                            : "Dłuższy tryb daje każdemu źródłu więcej czasu. Zmiana obowiązuje przy następnym odtworzeniu.";
+                        SelectField {
+                            unit: root.unit;
+                            field-width: 20 * root.unit;
+                            value: root.playback-startup-mode;
+                            options: ["Szybki (25 s bez postępu)", "Zrównoważony (45 s)", "Cierpliwy (2 min)", "Jedno źródło (5 min)"];
+                            selected(value) => { root.change-playback-startup-mode(value); }
+                        }
+                    }
+                    SettingsOption {
+                        unit: root.unit;
+                        label: "Preferencja źródeł";
+                        description: "Zmienia kolejność przy następnym odtworzeniu. Tryby testowe pomijają historię źródeł.";
+                        SelectField {
+                            unit: root.unit;
+                            field-width: 20 * root.unit;
+                            value: root.playback-source-preference;
+                            options: ["Automatycznie", "HTTP i debrid z cache", "Torrenty", "Mniejsze pliki"];
+                            selected(value) => { root.change-playback-source-preference(value); }
+                        }
+                    }
+                    SettingsOption {
+                        unit: root.unit;
                         label: "Preferowana polska wersja filmu";
                         description: "Dla filmów domyślnie napisy PL lub lektor PL. Bajki preferują dubbing PL. Wybór zależy od dostępnych źródeł.";
                         SelectField {
@@ -1505,6 +1554,70 @@ export component SettingsPage inherits Rectangle {
                             toggled => {
                                 root.children-recommendations = self.checked;
                                 root.change-children-recommendations(self.checked);
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 0.45 * root.unit;
+                        padding-top: 0.6 * root.unit;
+                        Text {
+                            text: "Kategorie filmów na stronie głównej";
+                            color: Theme.primary-foreground;
+                            font-size: root.unit;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "Domyślnie horrory, thrillery, komedie i kryminały. Zaznacz od 1 do 6. Tryb dziecięcy zostawia własne kategorie.";
+                            color: Theme.text-muted;
+                            font-size: 0.9 * root.unit;
+                            wrap: word-wrap;
+                        }
+                        for genre in root.home-genres : HorizontalLayout {
+                            spacing: root.unit;
+                            alignment: space-between;
+                            height: 2.4 * root.unit;
+                            Text {
+                                text: genre.label;
+                                color: Theme.primary-foreground;
+                                font-size: root.unit;
+                                vertical-alignment: center;
+                            }
+                            ToggleSwitch {
+                                unit: root.unit;
+                                checked: genre.active;
+                                toggled => { root.toggle-home-genre(genre.value); }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 0.45 * root.unit;
+                        padding-top: 0.6 * root.unit;
+                        Text {
+                            text: "Kategorie seriali na stronie głównej";
+                            color: Theme.primary-foreground;
+                            font-size: root.unit;
+                            font-weight: 600;
+                        }
+                        Text {
+                            text: "Bez wyboru zostaje rząd „Seriale popularne teraz”. Po zaznaczeniu od 1 do 6 pojawiają się te kategorie. Tryb dziecięcy zostawia własne kategorie.";
+                            color: Theme.text-muted;
+                            font-size: 0.9 * root.unit;
+                            wrap: word-wrap;
+                        }
+                        for genre in root.home-series-genres : HorizontalLayout {
+                            spacing: root.unit;
+                            alignment: space-between;
+                            height: 2.4 * root.unit;
+                            Text {
+                                text: genre.label;
+                                color: Theme.primary-foreground;
+                                font-size: root.unit;
+                                vertical-alignment: center;
+                            }
+                            ToggleSwitch {
+                                unit: root.unit;
+                                checked: genre.active;
+                                toggled => { root.toggle-home-series-genre(genre.value); }
                             }
                         }
                     }
@@ -1687,7 +1800,7 @@ export component SettingsPage inherits Rectangle {
                             { label: @tr("SETTINGS_SHORTCUT_SUBTITLES_DELAY" => "Adjust Subtitles Delay"), value: "G  H" },
                             { label: @tr("SETTINGS_SHORTCUT_PLAYBACK_SPEED" => "Adjust Playback Speed"), value: "[  ]" },
                             { label: @tr("SETTINGS_SHORTCUT_PLAY_NEXT" => "Play Next"), value: "Shift + N" },
-                            { label: @tr("SETTINGS_SHORTCUT_EXIT_BACK" => "Exit Fullscreen / Go Back"), value: "Esc" },
+                            { label: @tr("SETTINGS_SHORTCUT_EXIT_BACK" => "Close menu / Minimize window"), value: "Esc" },
                         ] : Rectangle {
                             height: 3.5 * root.unit;
                             background: transparent;

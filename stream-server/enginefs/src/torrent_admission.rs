@@ -6,6 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 pub type Admission = Arc<dyn Fn(Option<String>) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 static ADMISSION: OnceLock<Admission> = OnceLock::new();
+static PREVIEW_ADMISSION: OnceLock<Admission> = OnceLock::new();
 
 pub fn install(policy: Admission) -> Result<()> {
     ADMISSION
@@ -13,7 +14,19 @@ pub fn install(policy: Admission) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Torrent admission policy is already installed"))
 }
 
-fn source_hash(source: &TorrentSource) -> Option<String> {
+pub fn install_preview(policy: Admission) -> Result<()> {
+    PREVIEW_ADMISSION
+        .set(policy)
+        .map_err(|_| anyhow::anyhow!("Torrent preview admission policy is already installed"))
+}
+
+pub(crate) async fn check_preview(source: &TorrentSource) -> Result<()> {
+    let policy = PREVIEW_ADMISSION.get()
+        .ok_or_else(|| anyhow::anyhow!("Background torrent previews are disabled"))?;
+    policy(source_hash(source)).await
+}
+
+pub(crate) fn source_hash(source: &TorrentSource) -> Option<String> {
     let TorrentSource::Url(raw) = source else {
         return None;
     };

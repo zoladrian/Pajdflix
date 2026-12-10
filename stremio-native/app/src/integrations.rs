@@ -573,7 +573,19 @@ pub async fn enabled_debrid_providers(
     Ok(providers)
 }
 
+pub fn can_resolve_torrent_without_file_selector(selected: &Selected) -> bool {
+    // resolve() accepts a magnet hash, with no file index or filename filter.
+    // Preserve explicit choices and never convert an episode into an arbitrary
+    // file from its cached season pack.
+    matches!(&selected.stream.source, StreamSource::Torrent { file_idx: None, file_must_include, .. }
+        if file_must_include.is_empty())
+        && selected.stream_request.as_ref().is_some_and(|request| request.path.r#type == "movie")
+}
+
 pub async fn resolve_explicit_selection(mut selected: Selected) -> Selected {
+    if !can_resolve_torrent_without_file_selector(&selected) {
+        return selected;
+    }
     let StreamSource::Torrent { info_hash, .. } = &selected.stream.source else {
         return selected;
     };
@@ -595,9 +607,10 @@ pub async fn resolve_explicit_selection(mut selected: Selected) -> Selected {
         let Ok(resolved) = provider.resolve(&magnet).await else {
             continue;
         };
-        let Ok(url) = resolved.url.parse() else {
+        let Ok(url) = resolved.url.parse::<url::Url>() else {
             continue;
         };
+        if !matches!(url.scheme(), "http" | "https") { continue; }
         selected.stream.source = StreamSource::Url { url };
         selected.stream.behavior_hints.not_web_ready = false;
         return selected;
@@ -707,6 +720,38 @@ fn provider_from_db(value: &str) -> Option<ProviderKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_magnet_resolution_preserves_explicit_file_selection() {
+        use stremio_core::types::addon::{ResourcePath, ResourceRequest};
+
+        let mut selected = Selected {
+            stream: serde_json::from_value(serde_json::json!({
+                "infoHash": "0123456789abcdef0123456789abcdef01234567"
+            })).unwrap(),
+            stream_request: Some(ResourceRequest::new(
+                "https://example.test/manifest.json".parse().unwrap(),
+                ResourcePath::without_extra("stream", "movie", "tt123"),
+            )),
+            meta_request: None,
+            subtitles_path: None,
+        };
+        assert!(can_resolve_torrent_without_file_selector(&selected));
+        if let StreamSource::Torrent { file_idx, .. } = &mut selected.stream.source {
+            *file_idx = Some(0);
+        }
+        assert!(!can_resolve_torrent_without_file_selector(&selected));
+        if let StreamSource::Torrent { file_idx, file_must_include, .. } = &mut selected.stream.source {
+            *file_idx = None;
+            file_must_include.push("movie.mkv".into());
+        }
+        assert!(!can_resolve_torrent_without_file_selector(&selected));
+        if let StreamSource::Torrent { file_must_include, .. } = &mut selected.stream.source {
+            file_must_include.clear();
+        }
+        selected.stream_request.as_mut().unwrap().path.r#type = "series".into();
+        assert!(!can_resolve_torrent_without_file_selector(&selected));
+    }
 
     #[test]
     fn every_provider_has_a_stable_profile_scoped_reference() {

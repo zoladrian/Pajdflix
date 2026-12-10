@@ -39,6 +39,13 @@ impl AppPaths {
     }
 
     fn resolve() -> Result<Self> {
+        if std::env::var_os("PAJDFLIX_PLAYBACK_TEST_FILE").is_some()
+            && let Some(root) = std::env::var_os("PAJDFLIX_PLAYBACK_TEST_ROOT")
+        {
+            let root = PathBuf::from(root);
+            anyhow::ensure!(root.is_absolute(), "playback test profile path must be absolute");
+            return Ok(Self::from_root(root));
+        }
         let platform_root = dirs::data_local_dir().ok_or_else(|| {
             anyhow!("the operating system did not provide a local application-data directory")
         })?;
@@ -98,9 +105,7 @@ impl AppPaths {
         &self.plugins
     }
 
-    // The private build does not stage upstream installers, so nothing reads this yet.
     #[cfg(any(target_os = "windows", test))]
-    #[allow(dead_code)]
     pub(crate) fn updates(&self) -> &Path {
         &self.updates
     }

@@ -4,6 +4,8 @@ use enginefs::EngineFS;
 pub use state::AppState;
 pub use enginefs::torrent_admission;
 pub use enginefs::source_file_review;
+pub mod source_preview;
+pub mod startup_ranges;
 use std::{
     future::{IntoFuture, pending},
     io::IsTerminal,
@@ -18,7 +20,6 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 pub const DEFAULT_HTTP_PORT: u16 = 11470;
 pub const DEFAULT_HTTPS_PORT: u16 = 12470;
 
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub static GLOBAL_STATE: once_cell::sync::Lazy<std::sync::RwLock<Option<AppState>>> =
     once_cell::sync::Lazy::new(|| std::sync::RwLock::new(None));
 
@@ -47,11 +48,14 @@ pub mod jni;
 
 mod archives;
 pub mod cache_cleaner;
+pub mod disk_pressure;
 pub mod playback_cache;
 mod diagnostics;
 mod ffmpeg_setup;
 mod local_addon;
 mod routes;
+pub use routes::stream::{episode_file_mismatch, episode_file_rejected, resolved_episode_file, resolved_playback_filename};
+pub use routes::stream::prefetch_episode_start;
 mod ssdp;
 mod state;
 mod tui;
@@ -155,6 +159,8 @@ pub struct ServerHandle {
     bound_http_addr: SocketAddr,
     shutdown_tx: tokio::sync::mpsc::Sender<()>,
     join: std::thread::JoinHandle<anyhow::Result<Option<ShutdownSource>>>,
+    #[cfg(target_os = "android")]
+    runtime: tokio::runtime::Handle,
 }
 
 impl ServerHandle {
@@ -185,12 +191,16 @@ impl ServerHandle {
 pub fn start(cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::channel(1);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    #[cfg(target_os = "android")]
+    let (runtime_tx, runtime_rx) = std::sync::mpsc::sync_channel(1);
     let thread_cfg = cfg.clone();
 
     let join = std::thread::Builder::new()
         .name("stream-server".to_string())
         .spawn(move || {
             let rt = tokio::runtime::Runtime::new()?;
+            #[cfg(target_os = "android")]
+            runtime_tx.send(rt.handle().clone())?;
             rt.block_on(run(thread_cfg, shutdown_rx, Some(ready_tx)))
         })?;
 
@@ -214,6 +224,8 @@ pub fn start(cfg: ServerConfig) -> anyhow::Result<ServerHandle> {
         bound_http_addr,
         shutdown_tx,
         join,
+        #[cfg(target_os = "android")]
+        runtime: runtime_rx.recv()?,
     })
 }
 
@@ -478,11 +490,8 @@ async fn run_inner(
     state.http_addr = public_http_addr;
     state.update_install_exit_enabled = cfg.enable_update_exit;
 
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    {
-        if let Ok(mut guard) = GLOBAL_STATE.write() {
-            *guard = Some(state.clone());
-        }
+    if let Ok(mut guard) = GLOBAL_STATE.write() {
+        *guard = Some(state.clone());
     }
 
     {
@@ -497,6 +506,13 @@ async fn run_inner(
         state
             .download_engine
             .set_playback_assist_enabled(settings.playback_assist_enabled);
+        tracing::info!(
+            settings_seeding_enabled = settings.seeding_enabled,
+            engine_seeding_enabled = state.engine.seeding_enabled(),
+            download_engine_seeding_enabled = state.download_engine.seeding_enabled(),
+            upload_disabled = true,
+            "stream-server no-seed policy applied; uploading disabled"
+        );
     }
 
     let mut background_tasks = Vec::new();
@@ -729,11 +745,8 @@ async fn run_inner(
         task.abort();
     }
 
-    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
-    {
-        if let Ok(mut guard) = GLOBAL_STATE.write() {
-            *guard = None;
-        }
+    if let Ok(mut guard) = GLOBAL_STATE.write() {
+        *guard = None;
     }
 
     Ok(shutdown_source)
@@ -917,8 +930,10 @@ pub fn build_router(state: AppState) -> Router {
                 )
             }),
         )
-        .layer(axum::middleware::from_fn_with_state(state.clone(), security::protect))
         .layer(axum::middleware::from_fn(playback_cache::guard_request))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), disk_pressure::preflight))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), security::protect))
+        .layer(axum::middleware::from_fn(startup_ranges::trace_http_request))
         .with_state(state)
 }
 

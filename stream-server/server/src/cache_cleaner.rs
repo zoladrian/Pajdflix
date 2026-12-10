@@ -123,6 +123,11 @@ pub fn start(state: Arc<AppState>) -> JoinHandle<()> {
 }
 
 async fn clean_cache(state: &Arc<AppState>) -> anyhow::Result<()> {
+    // Retiring a torrent may wait for its pending metadata lookup. Do not
+    // hold the cache-wide write lease while waiting for an individual hash.
+    for hash in crate::playback_cache::abandoned_hashes() {
+        discard_abandoned_hash_once(state, &hash).await;
+    }
     let Ok(_access) = crate::playback_cache::access_gate().try_write_owned() else {
         info!("cache_cleanup_deferred_open_request");
         return Ok(());
@@ -133,6 +138,10 @@ async fn clean_cache(state: &Arc<AppState>) -> anyhow::Result<()> {
     let Some(_guard) = cleanup_lock(root)? else {
         return Ok(());
     };
+    clean_cache_body(state).await
+}
+
+async fn clean_cache_body(state: &AppState) -> anyhow::Result<()> {
     let settings = state.settings.read().await;
     let limit = settings.cache_size as u64;
     let delete_after_playback = true; // Always enabled for managed torrent payloads.
@@ -344,6 +353,77 @@ async fn clean_cache(state: &Arc<AppState>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A startup can fail before the player has a filename or a watched marker.
+pub fn abandon_source(hash: &str) {
+    if !crate::playback_cache::valid_hash(hash) { return; }
+    crate::playback_cache::mark_abandoned(hash);
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else { return; };
+    let Some(state) = crate::GLOBAL_STATE.read().ok().and_then(|state| state.clone()) else {
+        return;
+    };
+    let hash = hash.to_ascii_lowercase();
+    runtime.spawn(async move { discard_rejected_hash(&state, &hash).await });
+}
+
+/// The player has stopped using this hash. Clean it even while another torrent streams.
+pub async fn discard_rejected_source(hash: &str) {
+    let Some(state) = crate::GLOBAL_STATE.read().ok().and_then(|state| state.clone()) else {
+        return;
+    };
+    discard_rejected_hash(&state, &hash.to_ascii_lowercase()).await;
+}
+
+async fn discard_rejected_hash(state: &AppState, hash: &str) {
+    for _ in 0..20 {
+        if discard_abandoned_hash_once(state, hash).await { return; }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn discard_abandoned_hash_once(state: &AppState, hash: &str) -> bool {
+    if !crate::playback_cache::is_abandoned(hash) { return true; }
+    let mut removed = true;
+    for engine in [&state.engine, &state.download_engine] {
+        let download_dir = engine.download_dir.clone();
+        let source = hash.to_owned();
+        match engine.retire_unreferenced_engine_then(hash, move || {
+            let Some(root) = download_dir.parent() else { return Ok(false) };
+            let Some(_guard) = cleanup_lock(root)? else { return Ok(false) };
+            if !crate::playback_cache::is_abandoned(&source) { return Ok(true); }
+            Ok(delete_abandoned_payload(&source, &download_dir))
+        }).await {
+            Ok(true) => {},
+            Ok(false) => removed = false,
+            Err(error) => {
+                warn!(info_hash = %hash, %error, "cache_cleanup_rejected_source_deferred");
+                removed = false;
+            }
+        }
+        if Arc::ptr_eq(&state.engine, &state.download_engine) { break; }
+    }
+    if removed { crate::playback_cache::clear_abandoned(hash); }
+    removed
+}
+
+fn delete_abandoned_payload(hash: &str, download_dir: &std::path::Path) -> bool {
+    let path = download_dir.join(hash);
+    if !path.exists() || !crate::playback_cache::unlinked_path(&path) {
+        return true;
+    }
+    match crate::playback_cache::remove_inactive_directory(hash, &path) {
+        Ok(true) => {
+            info!(info_hash = %hash, "cache_cleanup_abandoned_source_deleted");
+            true
+        }
+        Ok(false) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            warn!(info_hash = %hash, %error, "cache_cleanup_abandoned_source_deferred");
+            false
+        }
+    }
+}
+
 /// Retry promptly while MPV releases its response body after an explicit close.
 pub async fn after_playback_closed(state: Arc<AppState>) {
     for _ in 0..20 {
@@ -352,6 +432,139 @@ pub async fn after_playback_closed(state: Arc<AppState>) {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// Best-effort free space before a stream rejects the disk as full.
+/// Deletes oldest non-playing torrent payloads until `needed` bytes are free
+/// on the volume (or nothing safe remains). Playing hashes stay protected.
+pub(crate) async fn emergency_free_space_except(
+    state: &AppState, download_dir: &std::path::Path, needed: u64, keep_hash: Option<&str>,
+) -> u64 {
+    let Ok(_access) = tokio::time::timeout(
+        Duration::from_millis(500), crate::playback_cache::access_gate().write_owned(),
+    ).await else {
+        info!("cache_cleanup_deferred_open_request");
+        return 0;
+    };
+    let Some(cache_root) = download_dir.parent() else {
+        return 0;
+    };
+    let Ok(Some(_guard)) = cleanup_lock(cache_root) else {
+        return 0;
+    };
+
+    // A failed source may never have created a watched marker. The engine
+    // still checks for readers, initializers and live playback leases.
+    for engine_fs in [&state.engine, &state.download_engine] {
+        for hash in engine_fs.list_engines().await {
+            if Some(hash.as_str()) == keep_hash || crate::playback_cache::is_playing(&hash) {
+                continue;
+            }
+            let _ = engine_fs.retire_unreferenced_engine(&hash).await;
+        }
+    }
+
+    let mut protected = HashSet::new();
+    for hash in crate::playback_cache::playing_hashes() {
+        protected.insert(download_dir.join(hash));
+    }
+    if let Some(hash) = keep_hash {
+        protected.insert(download_dir.join(hash));
+    }
+    for engine_fs in [&state.engine, &state.download_engine] {
+        for hash in engine_fs.list_engines().await {
+            if hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                protected.insert(engine_fs.download_dir.join(hash.to_ascii_lowercase()));
+            }
+        }
+    }
+
+    let mut candidates = Vec::new();
+    if download_dir.exists() {
+        let mut entries = match tokio::fs::read_dir(download_dir).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                warn!(%error, "emergency_free_space_readdir_failed");
+                return 0;
+            }
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type().await else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !crate::playback_cache::valid_hash(name) || !crate::playback_cache::unlinked_path(&path) {
+                continue;
+            }
+            if protected.iter().any(|p| path.starts_with(p) || p.starts_with(&path)) {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .await
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            let size = dir_size(&path).await;
+            candidates.push((path, size, modified));
+        }
+    }
+
+    candidates.sort_by_key(|(_, _, modified)| *modified);
+    let mut freed = 0u64;
+    for (path, size, _) in candidates {
+        if enginefs::cache_space::available(download_dir).unwrap_or(0) >= needed {
+            break;
+        }
+        match crate::playback_cache::remove_inactive_directory(
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default(),
+            &path,
+        ) {
+            Ok(true) => {
+                freed = freed.saturating_add(size);
+                info!(
+                    path = %path.display(),
+                    bytes = size,
+                    "emergency_free_space_deleted"
+                );
+            }
+            Ok(false) => {}
+            Err(error) => warn!(path = %path.display(), %error, "emergency_free_space_delete_failed"),
+        }
+    }
+
+    info!(freed, needed, "emergency_free_space_finished");
+    freed
+}
+
+async fn dir_size(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type().await else {
+                continue;
+            };
+            if kind.is_dir() && crate::playback_cache::unlinked_path(&path) {
+                stack.push(path);
+            } else if kind.is_file() && let Ok(meta) = entry.metadata().await {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
 }
 
 const WATCHED_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
@@ -691,6 +904,38 @@ mod tests {
         watched.closed_at = None;
         assert_eq!(expiry_reason(&watched, 1900, true), None);
         assert_eq!(expiry_reason(&record(2000), 1900, true), None);
+    }
+
+    #[tokio::test]
+    async fn rejected_payload_is_removed_while_another_response_holds_the_cache_read_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = Arc::new(enginefs::EngineFS::new_disk_backed(
+            root.path().to_path_buf(), Default::default(), None,
+        ).await.unwrap());
+        let rejected = "3a".repeat(20);
+        let abandoned = "5c".repeat(20);
+        let playing = "4b".repeat(20);
+        let rejected_dir = engine.download_dir.join(&rejected);
+        let abandoned_dir = engine.download_dir.join(&abandoned);
+        let playing_dir = engine.download_dir.join(&playing);
+        for path in [&rejected_dir, &abandoned_dir, &playing_dir] {
+            tokio::fs::create_dir_all(path).await.unwrap();
+            tokio::fs::write(path.join("fixture.mkv"), b"test").await.unwrap();
+        }
+        let state = Arc::new(AppState::new(engine, Default::default(), root.path().join("config")));
+        crate::playback_cache::mark_abandoned(&rejected);
+        crate::playback_cache::set_playing(&playing, true);
+        let read = crate::playback_cache::access_gate().read_owned().await;
+        let cleanup = tokio::time::timeout(Duration::from_secs(2), discard_rejected_hash(&state, &rejected)).await;
+        crate::playback_cache::mark_abandoned(&abandoned);
+        tokio::time::timeout(Duration::from_secs(2), clean_cache(&state)).await
+            .expect("an unrelated response must not block abandoned-source cleanup").unwrap();
+        drop(read);
+        crate::playback_cache::set_playing(&playing, false);
+        cleanup.expect("another stream must not block cleanup of this hash");
+        assert!(!rejected_dir.exists());
+        assert!(!abandoned_dir.exists());
+        assert!(playing_dir.join("fixture.mkv").is_file());
     }
 
     #[tokio::test]

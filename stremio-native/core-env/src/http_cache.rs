@@ -21,6 +21,7 @@ const REVALIDATE_AFTER_SECONDS: i64 = 60;
 const MAINTENANCE_WRITE_INTERVAL: usize = 64;
 const CATALOG_MAX_RETRIES: usize = 3;
 const CATALOG_RETRY_BASE_DELAY_MS: u64 = 250;
+const SEARCH_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(7);
 
 static REVALIDATING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static WRITES_SINCE_MAINTENANCE: AtomicUsize = AtomicUsize::new(0);
@@ -80,6 +81,16 @@ impl CacheRequest {
             url: canonical_url,
             headers: parts.headers.clone(),
         })
+    }
+    fn is_search_catalog(&self) -> bool {
+        self.resource_kind == ResourceKind::Catalog
+            && url::Url::parse(&self.url).is_ok_and(|url| {
+                url.query_pairs().any(|(name, _)| name == "search")
+                    || url.path_segments().and_then(Iterator::last).is_some_and(|last| {
+                        let extras = last.strip_suffix(".json").unwrap_or(last);
+                        url::form_urlencoded::parse(extras.as_bytes()).any(|(name, _)| name == "search")
+                    })
+            })
     }
 }
 
@@ -259,8 +270,9 @@ async fn send_request_with_retry(
     request: &CacheRequest,
     validators: Option<&Validators>,
 ) -> Result<NetworkResponse, EnvError> {
+    let is_search = request.is_search_catalog();
     let max_retries = match request.resource_kind {
-        ResourceKind::Catalog | ResourceKind::LegacyCatalog => CATALOG_MAX_RETRIES,
+        ResourceKind::Catalog | ResourceKind::LegacyCatalog if !is_search => CATALOG_MAX_RETRIES,
         _ => 0,
     };
     let mut retries = 0;
@@ -273,6 +285,9 @@ async fn send_request_with_retry(
                 }
                 retries += 1;
                 log_catalog_retry(request, retries, Some(response.status), None);
+            }
+            Ok(response) if is_search && response.status >= 400 => {
+                return Err(EnvError::Fetch(http_status_message(response.status)));
             }
             Ok(response) => return Ok(response),
             Err(error) if retries < max_retries => {
@@ -329,6 +344,9 @@ async fn send_request(
 ) -> Result<NetworkResponse, EnvError> {
     let log_url = sanitized_url_for_log(&request.url);
     let mut builder = client.get(&request.url);
+    if request.is_search_catalog() {
+        builder = builder.timeout(SEARCH_REQUEST_TIMEOUT);
+    }
     for (name, value) in &request.headers {
         builder = builder.header(name.as_str(), value.as_bytes());
     }
@@ -473,6 +491,7 @@ async fn write_response(
     )
     .await
     .map_err(|error| error.to_string())?;
+    drop(conn);
 
     if WRITES_SINCE_MAINTENANCE.fetch_add(1, Ordering::Relaxed) % MAINTENANCE_WRITE_INTERVAL
         == MAINTENANCE_WRITE_INTERVAL - 1
@@ -718,6 +737,20 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_search_only_on_catalog_requests() {
+        for (url, expected) in [
+            ("https://example.com/addon/catalog/movie/top/search=na%20no%C5%BCe&skip=20.json", true),
+            ("https://example.com/catalog/movie/top.json?search=knives+out", true),
+            ("https://example.com/catalog/movie/top/genre=Comedy.json", false),
+            ("https://example.com/catalog/movie/top/genre=search%3Dexample.json", false),
+            ("https://example.com/meta/movie/search=example.json", false),
+        ] {
+            let (parts, _) = Request::get(url).body(()).unwrap().into_parts();
+            assert_eq!(CacheRequest::classify(&parts).unwrap().is_search_catalog(), expected, "{url}");
+        }
+    }
+
+    #[test]
     fn classifies_only_the_selected_remote_resources() {
         assert_eq!(
             classify("https://example.com/manifest.json"),
@@ -830,6 +863,32 @@ mod tests {
 
         assert_eq!(response.status, 200);
         assert_eq!(attempts.load(Ordering::SeqCst), CATALOG_MAX_RETRIES + 1);
+    }
+
+    #[tokio::test]
+    async fn interactive_search_reports_gateway_timeout_without_retrying() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = [0_u8; 1024];
+            stream.read(&mut bytes).await.unwrap();
+            stream.write_all(b"HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await.unwrap();
+            assert!(tokio::time::timeout(
+                std::time::Duration::from_millis(450), listener.accept(),
+            ).await.is_err(), "interactive search unexpectedly retried");
+        });
+        let request = CacheRequest {
+            cache_key: "search-retry-test".to_owned(),
+            resource_kind: ResourceKind::Catalog,
+            url: format!("http://{address}/catalog/movie/top/search=na%20noze.json"),
+            headers: http::HeaderMap::new(),
+        };
+        let error = send_request_with_retry(&reqwest::Client::new(), &request, None)
+            .await.expect_err("gateway timeout must be reported");
+        assert!(error.to_string().contains("HTTP 504 Gateway Timeout"));
+        server.await.unwrap();
     }
 
     #[test]

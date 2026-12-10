@@ -48,7 +48,7 @@ export component DiscoverPage inherits Rectangle {
     in property <[string]> preview-genres: [];
     in property <[string]> preview-cast: [];
     in property <[string]> preview-directors: [];
-    in property <image> preview-poster;
+    in property <image> preview-background;
     in property <bool> preview-is-in-library: false;
     in property <bool> preview-is-watched: false;
     in property <bool> preview-has-trailer: false;
@@ -255,6 +255,14 @@ export component DiscoverPage inherits Rectangle {
                 message: @tr("Try changing the catalog filters.");
             }
 
+            if (!root.loading && root.rows.length == 0 && root.has-next-page) : PillButton {
+                unit: root.unit;
+                width: 12 * root.unit;
+                height: 3 * root.unit;
+                label: @tr("Load more results");
+                clicked => { root.request-next-page(); }
+            }
+
             if (!root.loading && root.rows.length > 0) : catalog-scroll := ListView {
                 vertical-stretch: 1;
                 viewport-width: catalog.width;
@@ -311,8 +319,8 @@ export component DiscoverPage inherits Rectangle {
             border-radius: 0.75 * root.unit;
             clip: true;
 
-            if (root.preview-poster.width > 0) : Image {
-                source: root.preview-poster;
+            if (root.preview-background.width > 0) : Image {
+                source: root.preview-background;
                 width: parent.width;
                 height: parent.height;
                 image-fit: cover;

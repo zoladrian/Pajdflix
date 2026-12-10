@@ -41,7 +41,7 @@ export component LibraryPage inherits Rectangle {
     callback request-login;
     callback remove-item(string);
     callback watched-changed(string, bool);
-    callback play-item(string);
+    callback play-item(string, string);
     callback dismiss-item(string);
     callback local-add-root(string);
     callback local-rescan;
@@ -327,9 +327,9 @@ export component LibraryPage inherits Rectangle {
                         root.watched-changed(id, watched);
                     }
                     library-remove-requested(id) => { root.remove-item(id); }
-                    play-clicked(id) => {
+                    play-clicked(id, video-id) => {
                         if (root.local-mode) { root.local-play(id); }
-                        else { root.play-item(id); }
+                        else { root.play-item(id, video-id); }
                     }
                     dismiss-requested(id) => { root.dismiss-item(id); }
                 }

@@ -43,6 +43,11 @@ pub fn setup_ui_callbacks(
     download_manager: Arc<crate::downloads::DownloadManager>,
 ) {
     let ui_weak = ui.as_weak();
+    ui.set_detail_quality_range_levels(slint::ModelRc::new(slint::VecModel::from(
+        stream_ranking::KNOWN_QUALITY_TABS.iter().map(|&quality| {
+            slint::SharedString::from(if quality == "1440p" { "2K" } else { quality })
+        }).collect::<Vec<_>>(),
+    )));
     // Hook up submodel setup functions
     models::auth::setup(ui, runtime);
     models::board::setup(ui, runtime, &navigation);
@@ -99,7 +104,25 @@ pub fn setup_ui_callbacks(
         let runtime = runtime.clone(); let selections = playback_selections.clone(); let weak = ui_weak.clone();
         move |quality| {
             if let Some(ui) = weak.upgrade() {
-                selections.set_picker_request(ui.get_detail_active_stream_version().as_str(), quality.as_str());
+                let quality = if quality == crate::playback::QUALITY_RANGE_LABEL {
+                    selections.quality_range().unwrap_or_else(|| {
+                        stream_ranking::QualityRange::new(0, stream_ranking::KNOWN_QUALITY_TABS.len() - 1).unwrap()
+                    }).to_string()
+                } else {
+                    quality.to_string()
+                };
+                selections.set_picker_request(ui.get_detail_active_stream_version().as_str(), &quality);
+                project_current_streams(&runtime, &selections, &weak);
+            }
+        }
+    });
+
+    ui.on_details_quality_range_changed({
+        let runtime = runtime.clone(); let selections = playback_selections.clone(); let weak = ui_weak.clone();
+        move |minimum, maximum| {
+            let Some(range) = stream_ranking::QualityRange::new(minimum as usize, maximum as usize) else { return; };
+            if let Some(ui) = weak.upgrade() {
+                selections.set_picker_request(ui.get_detail_active_stream_version().as_str(), &range.to_string());
                 project_current_streams(&runtime, &selections, &weak);
             }
         }
@@ -118,30 +141,38 @@ pub fn setup_ui_callbacks(
             let quality = ui.get_detail_active_stream_quality().to_string();
             let provider = ui.get_detail_active_stream_provider().to_string();
             let Some(id) = playback_selections.best_stream_id(&quality, &provider) else {
-                ui.set_error_message(
-                    format!("Brak źródła filmu dla jakości {quality}. Klipy i zwiastuny wymagają ręcznego wyboru.").into(),
-                );
+                let message = if stream_ranking::QualityRange::parse(&quality).is_some() {
+                    "Brak źródeł w tym zakresie dla wybranej wersji.".to_owned()
+                } else {
+                    format!("Brak źródła filmu dla jakości {quality}. Klipy i zwiastuny wymagają ręcznego wyboru.")
+                };
+                ui.set_error_message(message.into());
                 return;
             };
             tracing::info!(selection_id = %id, quality, provider, "automatic_movie_source_selected");
+            playback_selections.log_ranked_play(&id, "play_ranked_first", None);
             ui.invoke_play_stream(id.into());
         }
     });
 
     // Play stream action
-    crate::country_confirmation::install(ui);
-    ui.on_play_stream({
+    let play_stream = Arc::new({
         let ui_weak = ui_weak.clone();
         let runtime = runtime.clone();
         let playback_selections = playback_selections.clone();
         let native_playback_bridge = native_playback_bridge.clone();
         let navigation = navigation.clone();
         let selection_generation = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        move |selection_id| {
+        move |selection_id: slint::SharedString, test_mode: Option<crate::startup_diagnostics::StartupMode>, wait_without_limit: bool| {
+            let clicked_at = std::time::Instant::now();
             let request_generation = selection_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
             let switching_in_player = navigation.is_player_visible();
+            let guarded_failover = native_playback_bridge.as_ref()
+                .and_then(|bridge| bridge.guarded_failover_for(selection_id.as_str()));
+            if !switching_in_player {
+                playback_selections.refresh_source_preference();
+            }
             let requested_revision = navigation.snapshot().revision;
-            let requested_title = ui_weak.upgrade().map(|ui| ui.get_detail_title().to_string()).unwrap_or_default();
             tracing::info!(
                 selection_id = %selection_id,
                 native_playback_available = native_playback_bridge.is_some(),
@@ -150,6 +181,13 @@ pub fn setup_ui_callbacks(
             let Some((selected, stream_name)) = playback_selections.resolve(selection_id.as_str())
             else {
                 tracing::warn!(selection_id = %selection_id, "playback selection expired");
+                if let (Some(bridge), Some(pending)) = (native_playback_bridge.as_ref(), guarded_failover.as_ref()) {
+                    bridge.abandon_guarded_failover(pending, "source_selection_expired");
+                    return;
+                }
+                if switching_in_player && let Some(bridge) = native_playback_bridge.as_ref() {
+                    bridge.cancel_pending_failover(&ui_weak, "source_selection_expired");
+                }
                 if let Some(ui) = ui_weak.upgrade() {
                     ui.set_error_message(
                         "To źródło nie jest już dostępne. Wybierz je ponownie.".into(),
@@ -157,42 +195,121 @@ pub fn setup_ui_callbacks(
                 }
                 return;
             };
-            playback_selections.remember_play(selection_id.as_str());
-
+            if !switching_in_player && !details_selection_matches_episode(&selected) {
+                return;
+            }
+            if crate::preferred_source::release_rejected(&selected) {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_error_message("To źródło zostało odrzucone.".into());
+                }
+                if switching_in_player && let Some(bridge) = native_playback_bridge.as_ref() {
+                    bridge.cancel_pending_failover(&ui_weak, "user_rejected_source");
+                }
+                return;
+            }
+            if guarded_failover.is_none() && let Some(bridge) = native_playback_bridge.as_ref() {
+                bridge.invalidate_pending_autoplay();
+            }
+            let comparison = if let Some(mode) = test_mode {
+                let Some(request) = selected.stream_request.as_ref().filter(|_| native_playback_bridge.is_some()) else {
+                    if let Some(ui) = ui_weak.upgrade() {
+                        ui.set_error_message("Test wymaga źródła z karty filmu i odtwarzacza Pajdflixa.".into());
+                    }
+                    return;
+                };
+                let fingerprint = serde_json::json!([request, selected.stream.source]);
+                Some(crate::mpv_integration::StartupComparison {
+                    id: blake3::hash(fingerprint.to_string().as_bytes()).to_hex().to_string(),
+                    mode,
+                    clicked_at,
+                })
+            } else {
+                None
+            };
             let ui_weak = ui_weak.clone();
             let runtime = runtime.clone();
             let navigation = navigation.clone();
             let selection_generation = selection_generation.clone();
             let native_playback_bridge = native_playback_bridge.clone();
+            let playback_selections = playback_selections.clone();
             tokio::spawn(async move {
+                let resolving_at = std::time::Instant::now();
                 // Debrid unrestriction only happens after this explicit click.
                 // Any provider failure leaves the original source untouched.
                 let selected = crate::integrations::resolve_explicit_selection(selected).await;
+                let resolve_ms = resolving_at.elapsed().as_millis() as u64;
                 if navigation.snapshot().revision != requested_revision
                     || selection_generation.load(std::sync::atomic::Ordering::Acquire) != request_generation
                 {
                     tracing::debug!("discarded playback selection after navigation changed");
+                    if let (Some(bridge), Some(pending)) = (native_playback_bridge.as_ref(), guarded_failover.as_ref()) {
+                        bridge.abandon_guarded_failover(pending, "navigation_changed");
+                    }
                     return;
                 }
-                if !crate::country_confirmation::ensure_confirmed(ui_weak.clone(), &selected, requested_title).await {
-                    return;
+                let stopping_at = std::time::Instant::now();
+                if guarded_failover.is_none() {
+                    crate::vpn::stop_previous(&runtime, Some(&selected));
+                    crate::vpn::register_selection(&selected);
                 }
-                if navigation.snapshot().revision != requested_revision
-                    || selection_generation.load(std::sync::atomic::Ordering::Acquire) != request_generation
-                {
-                    return;
-                }
-                crate::vpn::stop_previous(&runtime, Some(&selected));
-                crate::vpn::register_selection(&selected);
+                let stop_dispatch_ms = stopping_at.elapsed().as_millis() as u64;
+                let ui_queued_at = std::time::Instant::now();
+                let runtime_handle = tokio::runtime::Handle::current();
                 let _ = slint::invoke_from_event_loop(move || {
+                    let _work = crate::ui_watchdog::Work::begin(crate::ui_watchdog::Phase::SourceSwitch);
                     if navigation.snapshot().revision != requested_revision
                         || selection_generation.load(std::sync::atomic::Ordering::Acquire) != request_generation
                     {
                         return;
                     }
                     if let Some(ui) = ui_weak.upgrade() {
+                        if !switching_in_player && !details_selection_matches_episode(&selected) {
+                            return;
+                        }
+                        let Some((candidate, _)) = playback_selections.resolve(selection_id.as_str()) else {
+                            if let (Some(bridge), Some(pending)) = (native_playback_bridge.as_ref(), guarded_failover.as_ref()) {
+                                bridge.abandon_guarded_failover(pending, "source_selection_expired");
+                                return;
+                            }
+                            if switching_in_player && let Some(bridge) = native_playback_bridge.as_ref() {
+                                bridge.cancel_pending_failover(&ui_weak, "source_selection_expired");
+                            }
+                            ui.set_error_message("To źródło nie jest już dostępne. Wybierz je ponownie.".into());
+                            return;
+                        };
+                        if crate::preferred_source::release_rejected(&candidate)
+                            || crate::preferred_source::release_rejected(&selected)
+                        {
+                            if switching_in_player && let Some(bridge) = native_playback_bridge.as_ref() {
+                                if let Some(pending) = guarded_failover.as_ref() {
+                                    bridge.abandon_guarded_failover(pending, "user_rejected_source");
+                                } else {
+                                    bridge.cancel_pending_failover(&ui_weak, "user_rejected_source");
+                                }
+                            }
+                            ui.set_error_message("To źródło zostało odrzucone.".into());
+                            return;
+                        }
+                        if let Some(pending) = guarded_failover.as_ref() {
+                            if !native_playback_bridge.as_ref().is_some_and(|bridge| bridge.commit_guarded_failover(pending, &selected)) {
+                                return;
+                            }
+                            let _runtime = runtime_handle.enter();
+                            crate::vpn::stop_previous(&runtime, Some(&selected));
+                            crate::vpn::register_selection(&selected);
+                        }
+                        playback_selections.remember_play(selection_id.as_str(), clicked_at);
+                        playback_selections.log_ranked_play(selection_id.as_str(), "play_selection", None);
+                        let preparing_at = std::time::Instant::now();
                         if switching_in_player && let Some(bridge) = native_playback_bridge.as_ref() {
                             bridge.prepare_stream_switch();
+                            tracing::info!(%selection_id, resolve_ms, stop_dispatch_ms,
+                                ui_queue_ms = preparing_at.duration_since(ui_queued_at).as_millis() as u64,
+                                prepare_ms = preparing_at.elapsed().as_millis() as u64, "playback_switch_prepared");
+                        }
+                        if let Some(bridge) = native_playback_bridge.as_ref() {
+                            bridge.set_startup_comparison(comparison.map(|test| (selected.clone(), test)));
+                            bridge.set_startup_wait(wait_without_limit.then(|| selected.clone()));
                         }
                         let detail_title = ui.get_detail_title().to_string();
                         let is_series = ui.get_detail_is_series();
@@ -226,6 +343,16 @@ pub fn setup_ui_callbacks(
 
                         ui.set_player_title(player_title.into());
                         ui.set_player_stream_name(stream_name.into());
+                        let reason = playback_selections.take_selection_reason(selection_id.as_str());
+                        tracing::info!(reason, "playback_selection_reason");
+                        ui.set_player_torrent_decision(reason.into());
+                        ui.set_player_torrent_metrics(if matches!(&selected.stream.source,
+                            stremio_core::types::resource::StreamSource::Torrent { .. })
+                        {
+                            "Pełne źródła — nieznane · Transfer — nieznany · ETA — nieznane".into()
+                        } else {
+                            "".into()
+                        });
                         ui.set_player_torrent_warning(matches!(
                             selected.stream.source,
                             stremio_core::types::resource::StreamSource::Torrent { .. }
@@ -234,10 +361,12 @@ pub fn setup_ui_callbacks(
                         ui.set_player_poster_image(ui.get_detail_poster());
                         ui.set_player_video_frame(slint::Image::default());
                         ui.set_player_has_video_frame(false);
+                        ui.set_player_manual_subdl_available(false);
                         ui.set_player_error("".into());
                         ui.set_player_loading(true);
                         ui.set_player_buffering(false);
                         ui.set_player_buffering_percent(0.0);
+                        ui.set_player_startup_download(Default::default());
                         ui.set_player_controls_visible(true);
                         ui.set_player_is_series(is_series);
                         if is_series {
@@ -264,6 +393,7 @@ pub fn setup_ui_callbacks(
                         ui.invoke_focus_app_shortcuts();
                         navigation.dispatch_and_project(&ui, NavigationIntent::OpenPlayer);
                     }
+                    let _dispatch = crate::ui_watchdog::Work::begin(crate::ui_watchdog::Phase::PlayerModelDispatch);
                     runtime.dispatch(RuntimeAction {
                         field: None,
                         action: Action::Load(ActionLoad::Player(Box::new(selected))),
@@ -271,6 +401,19 @@ pub fn setup_ui_callbacks(
                 });
             });
         }
+    });
+    ui.on_play_stream({
+        let play_stream = play_stream.clone();
+        move |id| play_stream(id, None, false)
+    });
+    ui.on_play_stream_without_limit({
+        let play_stream = play_stream.clone();
+        move |id| play_stream(id, None, true)
+    });
+    ui.on_test_stream(move |id, longer| {
+        let mode = if longer { crate::startup_diagnostics::StartupMode::SingleSource }
+            else { crate::startup_diagnostics::StartupMode::Fast };
+        play_stream(id, Some(mode), false);
     });
 
     let clipboard = Arc::new(Mutex::new(arboard::Clipboard::new().ok()));
@@ -549,6 +692,13 @@ pub(crate) fn project_current_streams(
     if let Some(ui) = ui_weak.upgrade() {
         crate::event_loop::project_stream_selection_views(&ui, ui_weak, views, polish_production, playback_selections);
     }
+}
+
+fn details_selection_matches_episode(selected: &stremio_core::models::player::Selected) -> bool {
+    selected.stream_request.as_ref().is_none_or(|request| {
+        let episode = (request.path.r#type == "series").then_some(request.path.id.as_str());
+        crate::models::details::matches_requested_episode(episode)
+    })
 }
 
 fn ranking_mode_name(mode: stream_ranking::RankingMode) -> &'static str {

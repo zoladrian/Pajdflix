@@ -52,6 +52,7 @@ export component SeeAllButton inherits ButtonSurface {
 export component MetaRow inherits Rectangle {
     in property <length> unit: Theme.root-font-size;
     in property <string> title: "";
+    in property <length> title-font-size: 1.6 * root.unit;
     in property <string> message: "";
     in property <bool> show-see-all: false;
     in property <string> see-all-label: @tr("BUTTON_SEE_ALL" => "See All");
@@ -81,7 +82,7 @@ export component MetaRow inherits Rectangle {
             height: parent.height;
             text: root.title;
             color: Theme.primary-foreground;
-            font-size: 1.6 * root.unit;
+            font-size: root.title-font-size;
             font-weight: 500;
             vertical-alignment: center;
             overflow: elide;

@@ -18,6 +18,7 @@ use stremio_core::runtime::Runtime;
 
 const CACHE_FILE: &str = "title-cache-v1.json";
 const MAX_IN_FLIGHT: usize = 4;
+static TITLE_LOOKUPS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_IN_FLIGHT);
 const BATCH_CAP: usize = 40;
 
 struct TitleCache {
@@ -79,6 +80,41 @@ pub fn display(id: &str, fallback: &str) -> String {
         .get(id)
         .cloned()
         .unwrap_or_else(|| fallback.to_owned())
+}
+
+pub(crate) fn cached_search_matches(query: &str) -> Vec<(String, String)> {
+    let query = normalize_search_title(query);
+    if query.chars().count() < 3 {
+        return Vec::new();
+    }
+    let guard = cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut matches = guard
+        .titles
+        .iter()
+        .filter_map(|(id, title)| {
+            let normalized = normalize_search_title(title);
+            (normalized == query || normalized.strip_prefix(&query).is_some_and(|rest| rest.starts_with(' ')))
+                .then(|| (normalized != query, id.clone(), title.clone()))
+        })
+        .collect::<Vec<_>>();
+    matches.sort_by(|a, b| (a.0, &a.2, &a.1).cmp(&(b.0, &b.2, &b.1)));
+    matches.into_iter().take(10).map(|(_, id, title)| (id, title)).collect()
+}
+
+fn normalize_search_title(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'ą' => 'a', 'ć' => 'c', 'ę' => 'e', 'ł' => 'l',
+            'ń' => 'n', 'ó' => 'o', 'ś' => 's', 'ź' | 'ż' => 'z',
+            c if c.is_alphanumeric() => c,
+            _ => ' ',
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn remember(id: &str, title: &str) -> bool {
@@ -148,6 +184,7 @@ fn hydrate(
             .map(|(id, kind, catalog_name)| {
                 let providers = providers.clone();
                 async move {
+                    let _permit = TITLE_LOOKUPS.acquire().await.expect("title lookup limiter stays open");
                     let title = fetch_title(&providers, &id, &kind, &catalog_name).await;
                     (id, catalog_name, title)
                 }

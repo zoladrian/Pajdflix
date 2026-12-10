@@ -2998,6 +2998,7 @@ dependencies = [
  "bytes",
  "futures",
  "hex",
+ "libc",
  "librqbit",
  "memmap2",
  "moka",
@@ -3007,12 +3008,14 @@ dependencies = [
  "serde",
  "serde_bencode",
  "serde_json",
+ "stream-ranking",
  "thiserror 2.0.20",
  "tokio",
  "tokio-util",
  "tracing",
  "url",
  "urlencoding",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9700,6 +9703,7 @@ dependencies = [
  "settings-gui",
  "sha2 0.11.0",
  "ssdp-client",
+ "stream-ranking",
  "sysinfo",
  "tao",
  "tar",
@@ -10407,7 +10411,7 @@ dependencies = [
 
 [[package]]
 name = "stremio-native"
-version = "1.0.0"
+version = "1.3.0"
 dependencies = [
  "anyhow",
  "arboard",

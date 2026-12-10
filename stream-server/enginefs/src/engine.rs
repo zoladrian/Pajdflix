@@ -37,6 +37,7 @@ pub struct Engine<H: TorrentHandle> {
     /// Whether this torrent was paused by the idle seeding-disabled policy.
     /// A new playback request resumes it before making a file wanted.
     pub idle_paused: AtomicBool,
+    pub(crate) retiring: AtomicBool,
 }
 
 impl<H: TorrentHandle> Engine<H> {
@@ -55,6 +56,7 @@ impl<H: TorrentHandle> Engine<H> {
                 .max_capacity(64 * 1024 * 1024) // 64MB cache per engine
                 .build(),
             idle_paused: AtomicBool::new(false),
+            retiring: AtomicBool::new(false),
         }
     }
 

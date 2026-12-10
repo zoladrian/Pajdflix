@@ -5,7 +5,8 @@ use crate::models::{
     sync_fingerprint_changed,
 };
 use crate::{
-    AppModel, AppModelField, MainWindow, NavigationController, NavigationIntent, SearchSuggestion,
+    AppModel, AppModelField, BoardSection, MainWindow, MediaCardItem, NavigationController,
+    NavigationIntent, SearchSuggestion,
 };
 use core_env::DesktopEnv;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -14,6 +15,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use stremio_core::{
+    constants::CINEMETA_URL,
     models::{
         catalogs_with_extra::{CatalogsWithExtra, Selected},
         common::Loadable,
@@ -21,7 +23,7 @@ use stremio_core::{
     },
     runtime::{
         Runtime, RuntimeAction,
-        msg::{Action, ActionLoad, ActionSearch},
+        msg::{Action, ActionCatalogsWithExtra, ActionLoad, ActionSearch},
     },
     types::addon::{Descriptor, ExtraValue},
 };
@@ -29,6 +31,42 @@ use stremio_core::{
 static LAST_LOCAL_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
 static LAST_RESULTS_SYNC_STATE: OnceLock<Mutex<Option<SyncFingerprint>>> = OnceLock::new();
 const LOCAL_SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+// The dependency builds a bounded Levenshtein automaton for each token.
+const MAX_LOCAL_SEARCH_TOKEN_BYTES: usize = 64;
+
+fn is_app_link(query: &str) -> bool {
+    query.starts_with("magnet:") || query.starts_with("stremio:")
+}
+
+fn supports_local_suggestions(query: &str) -> bool {
+    !query.is_empty()
+        && !is_app_link(query)
+        && query
+            .split_whitespace()
+            .all(|token| token.len() <= MAX_LOCAL_SEARCH_TOKEN_BYTES)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{keep_current_search, supports_local_suggestions};
+
+    #[test]
+    fn repeated_search_keeps_pending_or_visible_results_and_retries_empty_search() {
+        assert!(keep_current_search(true, true, false));
+        assert!(keep_current_search(true, false, true));
+        assert!(!keep_current_search(true, false, false));
+        assert!(!keep_current_search(false, true, true));
+    }
+
+    #[test]
+    fn skips_links_and_overlong_tokens_in_local_suggestions() {
+        assert!(supports_local_suggestions("Podziemny krąg"));
+        assert!(!supports_local_suggestions(""));
+        assert!(!supports_local_suggestions("magnet:?xt=urn:btih:123"));
+        assert!(!supports_local_suggestions("stremio://detail/movie/tt0137523"));
+        assert!(!supports_local_suggestions(&"x".repeat(512)));
+    }
+}
 
 pub fn setup(
     ui: &MainWindow,
@@ -43,6 +81,7 @@ pub fn setup(
 
     ui.on_global_search_edited({
         let runtime = runtime.clone();
+        let ui_weak = ui.as_weak();
         let pending_local_search = Arc::clone(&pending_local_search);
         move |query| {
             let mut pending = pending_local_search
@@ -51,8 +90,15 @@ pub fn setup(
             if let Some(task) = pending.take() {
                 task.abort();
             }
+            let query = query.trim();
+            if !supports_local_suggestions(query) {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.set_search_suggestions(ModelRc::new(VecModel::from(Vec::new())));
+                }
+                return;
+            }
             let runtime = runtime.clone();
-            let query = query.trim().to_owned();
+            let query = query.to_owned();
             *pending = Some(tokio::spawn(async move {
                 tokio::time::sleep(LOCAL_SEARCH_DEBOUNCE).await;
                 runtime.dispatch(RuntimeAction {
@@ -126,7 +172,7 @@ fn submit_search(
         return;
     }
 
-    if query.starts_with("magnet:") || query.starts_with("stremio:") {
+    if is_app_link(&query) {
         crate::deep_link::handle(
             crate::single_instance::AppCommand::Open(query),
             ui,
@@ -136,17 +182,34 @@ fn submit_search(
         return;
     }
 
+    let same_query = runtime.model().is_ok_and(|model| {
+        selected_query(&model.search) == Some(query.as_str())
+    });
     ui.set_search_query(query.as_str().into());
     ui.set_search_suggestions(ModelRc::new(VecModel::from(Vec::new())));
-    ui.set_search_sections(ModelRc::new(VecModel::from(Vec::new())));
-    ui.set_search_catalog_count(0);
-    ui.set_search_loading(true);
     navigation.dispatch_and_project(
         ui,
         NavigationIntent::OpenSearch {
             query: query.clone(),
         },
     );
+    if keep_current_search(
+        same_query,
+        ui.get_search_loading(),
+        ui.get_search_sections().iter().any(|section| section.items.row_count() > 0),
+    ) {
+        return;
+    }
+    ui.set_search_sections(ModelRc::new(VecModel::from(Vec::new())));
+    ui.set_search_catalog_count(0);
+    ui.set_search_loading(true);
+    crate::models::clear_sync_fingerprint(&LAST_RESULTS_SYNC_STATE);
+    if same_query {
+        runtime.dispatch(RuntimeAction {
+            field: Some(AppModelField::Search),
+            action: Action::Unload,
+        });
+    }
 
     runtime.dispatch(RuntimeAction {
         field: Some(AppModelField::Search),
@@ -158,6 +221,64 @@ fn submit_search(
             }],
         })),
     });
+
+    // Start the built-in movie/series results even if several other addons are
+    // ahead of them in the visible catalog list.
+    let primary_catalogs = runtime.model().map(|model| {
+        model.search.catalogs.iter().enumerate().filter_map(|(index, catalog)| {
+            let page = catalog.first()?;
+            let primary = page.request.base.host_str() == CINEMETA_URL.host_str()
+                && matches!(page.request.path.r#type.as_str(), "movie" | "series");
+            primary.then_some(index)
+        }).collect::<Vec<_>>()
+    }).unwrap_or_default();
+    for index in primary_catalogs {
+        runtime.dispatch(RuntimeAction {
+            field: Some(AppModelField::Search),
+            action: Action::CatalogsWithExtra(ActionCatalogsWithExtra::LoadRange(index..index)),
+        });
+    }
+}
+
+fn keep_current_search(same_query: bool, loading: bool, has_results: bool) -> bool {
+    same_query && (loading || has_results)
+}
+
+fn selected_query(search: &CatalogsWithExtra) -> Option<&str> {
+    search.selected.as_ref()?.extra.iter()
+        .find(|extra| extra.name == "search")
+        .map(|extra| extra.value.as_str())
+}
+
+fn cached_cards(
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
+    query: &str,
+) -> Vec<MediaCardItem> {
+    // Autocomplete and the title cache lack genre data for the children's filter.
+    if crate::config::with_config(|config| config.children_recommendations) {
+        return Vec::new();
+    }
+    let matches = crate::localized_titles::cached_search_matches(query);
+    if matches.is_empty() {
+        return Vec::new();
+    }
+    let Ok(model) = runtime.model() else { return Vec::new(); };
+    matches.into_iter().filter_map(|(id, title)| {
+        let (kind, poster, description) = if let Some(item) = model.ctx.library.items.get(&id) {
+            (item.r#type.as_str(), item.poster.as_ref(), "")
+        } else {
+            let item = model.local_search.current_records.iter().find(|item| item.id == id)?;
+            (item.r#type.as_str(), item.poster.as_ref(), item.release_info.as_deref().unwrap_or_default())
+        };
+        matches!(kind, "movie" | "series").then(|| MediaCardItem {
+            id: id.into(),
+            title: title.into(),
+            media_type: kind.into(),
+            poster_url: poster.map(url::Url::as_str).unwrap_or_default().into(),
+            description: description.into(),
+            ..Default::default()
+        })
+    }).collect()
 }
 
 fn open_details(
@@ -231,21 +352,29 @@ pub fn sync_results(
     ui: &MainWindow,
     search: &CatalogsWithExtra,
     addons: &[Descriptor],
-    _ui_weak: &slint::Weak<MainWindow>,
+    runtime: &Arc<Runtime<DesktopEnv, AppModel>>,
 ) {
+    let Some(query) = selected_query(search) else {
+        return;
+    };
+    if !runtime.model().is_ok_and(|model| selected_query(&model.search) == Some(query)) {
+        return;
+    }
     let catalog_count = search.catalogs.len();
     let loading = search.catalogs.iter().any(|catalog| {
-        catalog.first().is_none_or(|page| {
-            page.content
-                .as_ref()
-                .is_none_or(|content| matches!(content, Loadable::Loading))
-        })
+        catalog.first().is_some_and(|page| matches!(&page.content, Some(Loadable::Loading)))
     });
+    let mut cached = cached_cards(runtime, query);
 
     let mut fingerprint = Fingerprint::new();
     fingerprint.bool(crate::config::with_config(|config| config.children_recommendations));
     fingerprint.usize(catalog_count);
     fingerprint.bool(loading);
+    fingerprint.str(query);
+    for card in &cached {
+        fingerprint.str(card.id.as_str());
+        fingerprint.str(card.title.as_str());
+    }
     for addon in addons {
         fingerprint.str(addon.transport_url.as_str());
         for catalog in &addon.manifest.catalogs {
@@ -283,6 +412,25 @@ pub fn sync_results(
                 sections.push(section);
             }
         }
+    }
+
+    // Show cards that are ready ahead of provider placeholders and errors.
+    sections.sort_by_key(|section| match (section.items.row_count() > 0, section.loading) {
+        (true, _) => 0,
+        (false, true) => 1,
+        (false, false) => 2,
+    });
+    let online_ids = sections.iter().flat_map(|section| section.items.iter())
+        .map(|item| item.id).collect::<HashSet<_>>();
+    cached.retain(|item| !online_ids.contains(&item.id));
+    if !cached.is_empty() {
+        sections.insert(0, BoardSection {
+            title: "Wyniki z pamięci".into(),
+            catalog_index: -1,
+            poster_shape: "poster".into(),
+            items: ModelRc::new(VecModel::from(cached)),
+            ..Default::default()
+        });
     }
 
     // Update rows in-place when the section count is stable so the ListView

@@ -89,7 +89,7 @@ export component SearchPage inherits Rectangle {
         }
     }
 
-    if (root.query != "" && !root.loading && root.catalog-count == 0) : EmptyState {
+    if (root.query != "" && !root.loading && root.catalog-count == 0 && root.sections.length == 0) : EmptyState {
         x: root.unit;
         width: max(0px, root.width - 2 * root.unit);
         height: 18 * root.unit;
@@ -122,7 +122,7 @@ export component SearchPage inherits Rectangle {
             width: parent.width;
             height: 3 * root.unit + section-card-height;
             background: transparent;
-            property <int> visible-catalog-index: section.catalog-index;
+            property <int> visible-catalog-index: section.loading ? section.catalog-index : -1;
 
             init => {
                 if (self.visible-catalog-index >= 0) {

@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
+pub mod playback_policy;
 pub mod polish_versions;
+pub mod startup;
+pub mod subtitle_promotions;
+pub mod subtitle_repair;
+pub mod torrent_selection;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -19,6 +24,66 @@ pub enum DebridAvailability {
     Uncached,
     Unknown,
     ProviderUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourcePreference {
+    #[default]
+    Automatic,
+    HttpOrCached,
+    Torrent,
+    Smaller,
+}
+
+impl SourcePreference {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::HttpOrCached => "http_or_cached",
+            Self::Torrent => "torrent",
+            Self::Smaller => "smaller",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Automatic => "Automatycznie",
+            Self::HttpOrCached => "HTTP i debrid z cache",
+            Self::Torrent => "Torrenty",
+            Self::Smaller => "Mniejsze pliki",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        [Self::Automatic, Self::HttpOrCached, Self::Torrent, Self::Smaller]
+            .into_iter()
+            .find(|preference| preference.label() == label)
+    }
+
+    pub fn priority(self, http: bool, torrent: bool, cached: bool, bytes: Option<u64>) -> u64 {
+        match self {
+            Self::Automatic => 0,
+            Self::HttpOrCached => u64::from(!(http || cached)),
+            Self::Torrent => u64::from(!torrent || cached),
+            Self::Smaller => bytes.filter(|bytes| *bytes > 0).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn source_preferences_rank_their_own_signals_with_unknown_size_last() {
+    let http = |mode: SourcePreference| mode.priority(true, false, false, Some(800));
+    let torrent = |mode: SourcePreference| mode.priority(false, true, false, Some(500));
+    let cached = |mode: SourcePreference| mode.priority(false, true, true, Some(1000));
+    assert_eq!(http(SourcePreference::Automatic), torrent(SourcePreference::Automatic));
+    assert!(http(SourcePreference::HttpOrCached) < torrent(SourcePreference::HttpOrCached));
+    assert_eq!(http(SourcePreference::HttpOrCached), cached(SourcePreference::HttpOrCached));
+    assert!(torrent(SourcePreference::Torrent) < http(SourcePreference::Torrent));
+    assert!(torrent(SourcePreference::Torrent) < cached(SourcePreference::Torrent));
+    assert!(torrent(SourcePreference::Smaller) < http(SourcePreference::Smaller));
+    assert_eq!(SourcePreference::Smaller.priority(true, false, false, None), u64::MAX);
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -89,6 +154,76 @@ pub fn quality_tab(height: Option<u16>) -> &'static str {
     }
 }
 
+pub const KNOWN_QUALITY_TABS: [&str; 7] = ["SD", "480p", "720p", "1080p", "1440p", "4K", "8K"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QualityRange {
+    minimum: usize,
+    maximum: usize,
+}
+
+impl QualityRange {
+    pub fn new(minimum: usize, maximum: usize) -> Option<Self> {
+        (minimum <= maximum && maximum < KNOWN_QUALITY_TABS.len()).then_some(Self { minimum, maximum })
+    }
+
+    pub fn parse(policy: &str) -> Option<Self> {
+        let (minimum, maximum) = policy.split_once("..")?;
+        Self::new(quality_index(minimum)?, quality_index(maximum)?)
+    }
+
+    pub fn bounds(self) -> (usize, usize) {
+        (self.minimum, self.maximum)
+    }
+
+    pub fn priority(self, candidate: &str) -> Option<usize> {
+        let index = quality_index(candidate)?;
+        (self.minimum..=self.maximum).contains(&index).then(|| self.maximum - index)
+    }
+
+    pub fn contains(self, candidate: &str) -> bool {
+        self.priority(candidate).is_some()
+    }
+}
+
+impl std::fmt::Display for QualityRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}..{}", KNOWN_QUALITY_TABS[self.minimum], KNOWN_QUALITY_TABS[self.maximum])
+    }
+}
+
+fn quality_index(quality: &str) -> Option<usize> {
+    KNOWN_QUALITY_TABS.iter().position(|&tab| tab == quality)
+}
+
+/// Zero for the requested quality, then increasing distance down the ladder.
+/// Unknown resolutions are never inferred to be lower than a known one.
+pub fn lower_quality_distance(requested: &str, candidate: &str) -> Option<usize> {
+    if requested == candidate {
+        return Some(0);
+    }
+    let requested = quality_index(requested)?;
+    let candidate = quality_index(candidate)?;
+    requested.checked_sub(candidate)
+}
+
+/// When a source has failed, try the closest lower resolution first. Keep
+/// alternatives at the same resolution available when no lower one remains.
+pub fn initial_quality_priority(requested: &str, candidate: &str, auto_quality: &str) -> Option<usize> {
+    if requested == polish_versions::AUTO {
+        Some(usize::from(candidate != auto_quality))
+    } else if let Some(range) = QualityRange::parse(requested) {
+        range.priority(candidate)
+    } else {
+        lower_quality_distance(requested, candidate)
+    }
+}
+
+pub fn failover_quality_order(current: &str, candidate: &str) -> Option<(bool, usize)> {
+    let distance = lower_quality_distance(current, candidate)?;
+    Some((distance == 0, distance))
+}
+
 /// Only the qualities actually reported by the current sources.
 pub fn ordered_quality_tabs<I, S>(tabs: I) -> Vec<&'static str>
 where
@@ -135,6 +270,61 @@ pub fn movie_autoplay_exclusion(youtube: bool, name: &str, description: &str) ->
     None
 }
 
+/// Season packs, anthologies and multi-film dumps start slowly and often match
+/// the wrong title/episode. Keep them selectable, never as autoplay #1.
+pub fn bulk_rip_autoplay_exclusion(
+    name: &str,
+    description: &str,
+    size_bytes: Option<u64>,
+) -> Option<&'static str> {
+    if looks_like_season_pack(name, description, size_bytes) {
+        Some("Sezon / kolekcja / bardzo duży rip; tylko wybór ręczny")
+    } else {
+        None
+    }
+}
+
+/// Reject explicit multi-film releases unless an indexed file identifies the requested movie.
+pub fn unresolved_movie_collection(
+    name: &str,
+    description: &str,
+    movie_title: Option<&str>,
+    indexed_filename: Option<&str>,
+) -> bool {
+    fn words(text: &str) -> Vec<String> {
+        text.split(|c: char| !c.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    }
+
+    let release = format!(" {} ", words(&format!("{name} {description}")).join(" "));
+    let title_words = words(movie_title.unwrap_or_default());
+    let title = format!(" {} ", title_words.join(" "));
+    let explicit_collection = [
+        "movie collection", "film collection", "complete collection",
+        "complete trilogy", "complete saga", "complete anthology", "box set", "boxset",
+    ].into_iter().any(|marker| {
+        let marker = format!(" {marker} ");
+        release.contains(&marker) && !title.contains(&marker)
+    });
+    if !explicit_collection {
+        return false;
+    }
+    // Verify the indexed file's title, rather than accepting a substring of a sequel's title.
+    indexed_filename.is_none_or(|filename| {
+        let basename = filename.rsplit(['/', '\\']).next().unwrap_or_default();
+        let stem = basename.rsplit_once('.').map_or(basename, |(stem, _)| stem);
+        let filename_words = words(stem);
+        let Some(suffix) = filename_words.strip_prefix(title_words.as_slice()) else {
+            return true;
+        };
+        title_words.is_empty() || (!suffix.is_empty() && !suffix.first().is_some_and(|token| {
+            token.len() == 4 && token.parse::<u16>().is_ok_and(|year| (1888..=2099).contains(&year))
+        }))
+    })
+}
+
 pub fn youtube_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     ["youtube.com", "youtu.be", "youtube-nocookie.com"].iter()
@@ -144,6 +334,21 @@ pub fn youtube_host(host: &str) -> bool {
 #[cfg(test)]
 mod movie_autoplay_tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_movie_collections_need_a_matching_indexed_file() {
+        assert!(!unresolved_movie_collection(
+            "The Twilight Saga Eclipse 1080p", "", Some("The Twilight Saga Eclipse"), None,
+        ));
+        assert!(!unresolved_movie_collection("Alien 2160p REMUX", "", Some("Alien"), None));
+        assert!(unresolved_movie_collection("Alien Complete Collection", "", Some("Alien"), None));
+        assert!(unresolved_movie_collection(
+            "Alien Complete Collection", "", Some("Alien"), Some("Films/Alien.3.1992.mkv"),
+        ));
+        assert!(!unresolved_movie_collection(
+            "Alien Complete Collection", "", Some("Alien"), Some("Films/Alien.1979.1080p.mkv"),
+        ));
+    }
 
     #[test]
     fn clips_cannot_be_the_automatic_movie_source() {
@@ -310,6 +515,62 @@ pub fn prefer_children_audio(streams: &mut [RankedStream]) {
     });
 }
 
+/// Alphanumeric lowercase fingerprint so addon label noise does not break recall.
+pub fn normalize_release_name(name: &str) -> String {
+    name.chars()
+        .filter(|character| character.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub fn release_name_match(candidate: &str, remembered: &str) -> bool {
+    let left = normalize_release_name(candidate);
+    let right = normalize_release_name(remembered);
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    left == right || left.contains(&right) || right.contains(&left)
+}
+
+/// After a successful watch we keep the release name (not the torrent bytes).
+/// Boost matching addon rows so the next attempt starts with that rip.
+pub fn prefer_remembered_release(streams: &mut [RankedStream], remembered: &str) {
+    let remembered = remembered.trim();
+    if remembered.is_empty() {
+        return;
+    }
+    let matches = streams.iter().filter(|stream|
+        release_name_match(&stream.input.name, remembered)
+            || release_name_match(&stream.input.description, remembered)).count();
+    // A legacy provider label can match every release in the list.
+    if matches != 1 { return; }
+    let mut hit = false;
+    for stream in streams.iter_mut() {
+        if release_name_match(&stream.input.name, remembered)
+            || release_name_match(&stream.input.description, remembered)
+        {
+            stream.score = stream.score.saturating_add(90);
+            stream.reasons.push(ScoreReason {
+                kind: ReasonKind::Positive,
+                label: "Previously watched release".to_owned(),
+                points: 90,
+            });
+            hit = true;
+        }
+    }
+    if !hit {
+        return;
+    }
+    streams.sort_by(|left, right| {
+        right
+            .score
+            .cmp(&left.score)
+            .then_with(|| seeder_count(right).cmp(&seeder_count(left)))
+            .then_with(|| stream_size(left).cmp(&stream_size(right)))
+            .then_with(|| left.input.original_index.cmp(&right.input.original_index))
+    });
+}
+
 #[cfg(test)]
 mod children_audio_tests {
     use super::*;
@@ -365,6 +626,7 @@ fn seeder_count(stream: &RankedStream) -> u32 {
         .or_else(|| parse_seeders_from_text(&stream.input.description))
         .or_else(|| parse_seeders_from_text(&stream.input.name))
         .unwrap_or_default()
+        .min(50)
 }
 
 fn stream_size(stream: &RankedStream) -> u64 {
@@ -392,23 +654,25 @@ fn rank_one(input: RankInput) -> RankedStream {
     // Smart mode is the streaming default: a source that can start playback
     // quickly outranks a larger, higher-resolution file.
     if let Some(height) = parsed.quality_height {
+        // First-hit measure: dead 1080p/4K remuxes dominated failover chains.
+        // Prefer lively 720p/1080p WEB over 4K vanity labels.
         let points = match height {
-            1080..=1439 => 36,
-            720..=1079 => 28,
-            1440..=2159 => 16,
+            1080..=1439 => 34,
+            720..=1079 => 30,
+            1440..=2159 => 10,
             480..=719 => 8,
-            2160.. => 6,
+            2160.. => 0,
             _ => 0,
         };
         reason(ReasonKind::Positive, format!("{height}p video"), points);
     }
     if let Some(source) = parsed.source.as_deref() {
         let points = match source {
-            "WEB-DL" => 10,
-            "WEBRip" => 6,
+            "WEB-DL" => 12,
+            "WEBRip" => 8,
             "HDTV" => 2,
-            "BluRay" => -4,
-            "REMUX" => -14,
+            "BluRay" => -5,
+            "REMUX" => -18,
             "CAM" | "TS" => -40,
             _ => 0,
         };
@@ -439,12 +703,12 @@ fn rank_one(input: RankInput) -> RankedStream {
         .or_else(|| parse_seeders_from_text(&input.description))
         .or_else(|| parse_seeders_from_text(&input.name));
     if let Some(seeders) = effective_seeders {
+        // Reported counts remain a bounded hint until transfer progress is observed.
         let points = match seeders {
-            200.. => 36,
-            50..=199 => 24,
-            10..=49 => 14,
-            1..=9 => 4,
-            0 => -30,
+            50.. => 10,
+            10..=49 => 6,
+            1..=9 => 0,
+            0 => -12,
         };
         reason(
             if points >= 0 {
@@ -452,8 +716,14 @@ fn rank_one(input: RankInput) -> RankedStream {
             } else {
                 ReasonKind::Negative
             },
-            format!("{seeders} seeders"),
+            format!("{seeders} reported seeders (unverified)"),
             points,
+        );
+    } else {
+        reason(
+            ReasonKind::Negative,
+            "unreported seeders".to_owned(),
+            -6,
         );
     }
     let effective_size = input
@@ -462,18 +732,21 @@ fn rank_one(input: RankInput) -> RankedStream {
         .or_else(|| parse_size_bytes_from_text(&input.name));
     if let Some(size) = effective_size {
         let gib = size as f64 / 1_073_741_824.0;
+        // Prefer episode/single-title sizes that can start quickly.
         let points = if gib <= 0.2 {
             -16
         } else if gib <= 3.0 {
-            18
-        } else if gib <= 8.0 {
-            10
-        } else if gib <= 15.0 {
+            22
+        } else if gib <= 6.0 {
+            16
+        } else if gib <= 10.0 {
             2
-        } else if gib <= 30.0 {
-            -8
+        } else if gib <= 20.0 {
+            -18
+        } else if gib <= 40.0 {
+            -36
         } else {
-            -24
+            -60
         };
         reason(
             if points >= 0 {
@@ -483,6 +756,13 @@ fn rank_one(input: RankInput) -> RankedStream {
             },
             format!("{gib:.1} GiB"),
             points,
+        );
+    }
+    if looks_like_season_pack(&input.name, &input.description, effective_size) {
+        reason(
+            ReasonKind::Negative,
+            "season pack / bulk rip".to_owned(),
+            -70,
         );
     }
     match input.debrid {
@@ -737,6 +1017,97 @@ fn parse_size_token(token: &str) -> Option<u64> {
     None
 }
 
+/// Season packs and bulk dumps start slowly and often match the wrong episode.
+/// Detect from name/description + oversized payloads without needing meta context.
+fn looks_like_season_pack(name: &str, description: &str, size_bytes: Option<u64>) -> bool {
+    let text = format!("{name}\n{description}").to_ascii_lowercase();
+    let has_episode = regex_lite_contains_episode(&text);
+    // Keep markers explicit: bare "complete" / "seria" / "sezon" hit too many
+    // single-title releases and Polish descriptions.
+    let collection = [
+        "antholog",
+        "quadrilogie",
+        "trilog",
+        "collection",
+        "saga",
+        "boxset",
+        "box set",
+        "film collection",
+        "complete series",
+        "complete season",
+        "season pack",
+        "full season",
+        "whole season",
+        "komplet sezon",
+        "kompletny sezon",
+        "pełny sezon",
+        "pelny sezon",
+        "cały sezon",
+        "caly sezon",
+        "komplet serii",
+        "kompletna seria",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker));
+    let season_token = text.contains(".s0")
+        || text.contains(" s0")
+        || text.contains("-s0")
+        || text.contains(".s1")
+        || text.contains(" s1")
+        || text.contains("-s1")
+        || text.contains(".s2")
+        || text.contains(" s2")
+        || text.contains("-s2");
+    let polish_numbered_season = !has_episode
+        && ["sezon ", "sezon.", "seria ", "seria."]
+            .iter()
+            .any(|marker| {
+                text.match_indices(marker).any(|(idx, _)| {
+                    text[idx + marker.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_digit())
+                })
+            });
+    let season_only = !has_episode && (collection || season_token || polish_numbered_season);
+    let huge = size_bytes.is_some_and(|bytes| bytes >= 40 * 1_073_741_824);
+    season_only || huge
+}
+
+fn regex_lite_contains_episode(text: &str) -> bool {
+    // S01E02 / 1x02 style markers — keep this allocation-free and dependency-free.
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        let b = bytes[i];
+        if (b == b's' || b == b'S')
+            && bytes[i + 1].is_ascii_digit()
+            && (bytes[i + 2].is_ascii_digit() || bytes[i + 2] == b'e' || bytes[i + 2] == b'E')
+        {
+            // Look ahead for 'e' after one or two season digits.
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'e' || bytes[j] == b'E') {
+                let k = j + 1;
+                if k < bytes.len() && bytes[k].is_ascii_digit() {
+                    return true;
+                }
+            }
+        }
+        if bytes[i].is_ascii_digit()
+            && i + 2 < bytes.len()
+            && (bytes[i + 1] == b'x' || bytes[i + 1] == b'X')
+            && bytes[i + 2].is_ascii_digit()
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn parse_seeders_from_text(text: &str) -> Option<u32> {
     if let Some(idx) = text.find('👤') {
         let after = &text[idx + '👤'.len_utf8()..];
@@ -932,6 +1303,36 @@ mod tests {
     }
 
     #[test]
+    fn ordered_quality_ranges_are_inclusive_and_reject_unlabelled_sources() {
+        let range = QualityRange::parse("480p..720p").unwrap();
+        assert_eq!(range.to_string(), "480p..720p");
+        assert_eq!(initial_quality_priority("480p..720p", "720p", ""), Some(0));
+        assert_eq!(initial_quality_priority("480p..720p", "480p", ""), Some(1));
+        for quality in ["SD", "1080p", "4K", "Auto"] {
+            assert!(!range.contains(quality));
+            assert_eq!(initial_quality_priority("480p..720p", quality, ""), None);
+        }
+        let high = QualityRange::parse("1440p..8K").unwrap();
+        assert!(high.contains("1440p") && high.contains("4K") && high.contains("8K"));
+        assert!(!high.contains("1080p"));
+        assert!(QualityRange::parse("720p..480p").is_none());
+        assert!(QualityRange::parse("Auto..8K").is_none());
+        let single = QualityRange::parse("720p..720p").unwrap();
+        assert!(single.contains("720p") && !single.contains("480p"));
+    }
+
+    #[test]
+    fn failed_1080p_prefers_720p_then_480p_before_another_1080p() {
+        let mut candidates: Vec<_> = ["1080p", "480p", "4K", "Auto", "720p"]
+            .into_iter()
+            .filter_map(|quality| failover_quality_order("1080p", quality).map(|key| (key, quality)))
+            .collect();
+        candidates.sort_by_key(|(key, _)| *key);
+        assert_eq!(candidates.into_iter().map(|(_, quality)| quality).collect::<Vec<_>>(),
+            ["720p", "480p", "1080p"]);
+    }
+
+    #[test]
     fn original_mode_exactly_preserves_addon_order() {
         let ranked = rank_streams(
             [
@@ -980,6 +1381,20 @@ mod tests {
     }
 
     #[test]
+    fn smart_allows_bluray_and_remux_to_outrank_weaker_web_sources() {
+        let gib = 1_073_741_824;
+        let bluray = input(1, "1080p BluRay", 3 * gib, 10);
+        let quiet_web = input(0, "1080p WEB-DL", 3 * gib, 0);
+        let ranked = rank_streams([quiet_web, bluray], RankingMode::Smart, false);
+        assert_eq!(ranked[0].input.original_index, 1);
+
+        let remux = input(1, "1080p REMUX", 6 * gib, 50);
+        let large_quiet_web = input(0, "1080p WEB-DL", 8 * gib, 0);
+        let ranked = rank_streams([large_quiet_web, remux], RankingMode::Smart, false);
+        assert_eq!(ranked[0].input.original_index, 1);
+    }
+
+    #[test]
     fn smart_prefers_containers_that_start_before_the_full_download() {
         let avi = input(0, "1080p WEB-DL x264.avi", 2 * 1_073_741_824, 200);
         let mkv = input(1, "1080p WEB-DL x264.mkv", 2 * 1_073_741_824, 40);
@@ -1017,6 +1432,122 @@ mod tests {
             rank_streams([unavailable], RankingMode::Smart, false)[0].score,
             rank_streams([unknown], RankingMode::Smart, false)[0].score
         );
+    }
+
+    #[test]
+    fn season_packs_and_huge_rips_rank_below_episode_sized_sources() {
+        let pack = input(0, "Show.S01.Complete.1080p.WEB-DL", 80 * 1_073_741_824, 80);
+        let episode = input(1, "Show.S01E04.1080p.WEB-DL.mkv", 2 * 1_073_741_824, 25);
+        assert!(bulk_rip_autoplay_exclusion(
+            &pack.name,
+            &pack.description,
+            pack.size_bytes
+        )
+        .is_some());
+        assert!(bulk_rip_autoplay_exclusion(
+            &episode.name,
+            &episode.description,
+            episode.size_bytes
+        )
+        .is_none());
+        let ranked = rank_streams([pack, episode], RankingMode::Smart, false);
+        assert_eq!(ranked[0].input.original_index, 1);
+        assert!(
+            ranked
+                .iter()
+                .any(|stream| stream.reasons.iter().any(|r| r.label.contains("season pack")))
+        );
+    }
+
+    #[test]
+    fn anthology_and_collection_labels_count_as_bulk_rips() {
+        assert!(bulk_rip_autoplay_exclusion(
+            "Alien Anthologie Version Cinema 1080p",
+            "",
+            Some(12 * 1_073_741_824)
+        )
+        .is_some());
+        assert!(bulk_rip_autoplay_exclusion(
+            "Alien 6-Film Collection",
+            "",
+            Some(30 * 1_073_741_824)
+        )
+        .is_some());
+        assert!(bulk_rip_autoplay_exclusion(
+            "Alien.1979.1080p.WEB-DL.mkv",
+            "👤 40 💾 8.2 GB",
+            Some(8 * 1_073_741_824)
+        )
+        .is_none());
+        // Bare "complete" / "seria" must not ban ordinary single titles.
+        assert!(bulk_rip_autoplay_exclusion(
+            "Completely.Broken.2024.1080p.WEB-DL.mkv",
+            "seria filmowa PL",
+            Some(3 * 1_073_741_824)
+        )
+        .is_none());
+        assert!(bulk_rip_autoplay_exclusion(
+            "Show.Sezon.2.Complete.1080p.WEB-DL",
+            "",
+            Some(12 * 1_073_741_824)
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn higher_seeders_beat_slightly_larger_low_seed_rips() {
+        let quiet = input(0, "Title.1080p.WEB-DL.mkv", 3 * 1_073_741_824, 2);
+        let lively = input(1, "Title.1080p.WEB-DL.mkv", 4 * 1_073_741_824, 60);
+        let ranked = rank_streams([quiet, lively], RankingMode::Smart, false);
+        assert_eq!(ranked[0].input.original_index, 1);
+    }
+
+    #[test]
+    fn unknown_seeders_lose_to_known_swarm_webdl() {
+        let mut unknown = input(0, "Title.1080p.REMUX.mkv", 25 * 1_073_741_824, 0);
+        unknown.seeders = None;
+        unknown.description = "Title 1080p REMUX".to_owned();
+        let lively = input(1, "Title.720p.WEB-DL.mkv", 2 * 1_073_741_824, 40);
+        let ranked = rank_streams([unknown, lively], RankingMode::Smart, false);
+        assert_eq!(ranked[0].input.original_index, 1);
+    }
+
+    #[test]
+    fn remembered_release_is_tried_first_even_against_higher_base_score() {
+        let other = input(0, "Other.Title.1080p.WEB-DL.mkv", 2 * 1_073_741_824, 80);
+        let remembered = input(1, "Buddy.2026.1080p.AMZN.WEB-DL.mkv", 3 * 1_073_741_824, 5);
+        let mut ranked = rank_streams([other, remembered], RankingMode::Smart, false);
+        prefer_remembered_release(&mut ranked, "Buddy 2026 1080p AMZN WEB-DL");
+        assert_eq!(ranked[0].input.original_index, 1);
+        assert!(
+            ranked[0]
+                .reasons
+                .iter()
+                .any(|reason| reason.label.contains("Previously watched"))
+        );
+    }
+
+    #[test]
+    fn generic_provider_history_does_not_boost_multiple_releases() {
+        let mut first = input(0, "Torrentio 1080p", 2 * 1_073_741_824, 27);
+        first.description = "Lilja BDRip AV1 1080p".to_owned();
+        let mut second = input(1, "Torrentio 1080p", 2 * 1_073_741_824, 1);
+        second.description = "Lilja WEBRip H264 1080p".to_owned();
+        let mut ranked = rank_streams([first, second], RankingMode::Seeders, false);
+        let before = ranked.iter().map(|s| (s.input.id.clone(), s.score)).collect::<Vec<_>>();
+        prefer_remembered_release(&mut ranked, "Torrentio 1080p");
+        assert_eq!(before, ranked.iter().map(|s| (s.input.id.clone(), s.score)).collect::<Vec<_>>());
+        assert!(ranked.iter().all(|s| s.reasons.iter().all(|r| r.label != "Previously watched release")));
+    }
+
+    #[test]
+    fn inflated_reported_seeders_have_a_bounded_score() {
+        let moderate = input(0, "Title.1080p.WEB-DL.mkv", 2 * 1_073_741_824, 50);
+        let inflated = input(1, "Title.1080p.WEB-DL.mkv", 2 * 1_073_741_824, 1_000_000);
+        let ranked = rank_streams([moderate, inflated], RankingMode::Smart, false);
+        assert_eq!(ranked[0].score, ranked[1].score);
+        // The tie-breaker must not reintroduce an unlimited seeder bonus.
+        assert_eq!(ranked[0].input.original_index, 0);
     }
 
     #[test]

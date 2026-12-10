@@ -5,8 +5,19 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
-static ACTIVE_PLAYBACK: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+#[derive(Default)]
+struct PlaybackActivity {
+    playing: HashSet<String>,
+    abandoned: HashSet<String>,
+}
+
+static PLAYBACK_ACTIVITY: OnceLock<Mutex<PlaybackActivity>> = OnceLock::new();
 static ACCESS_GATE: OnceLock<Arc<tokio::sync::RwLock<()>>> = OnceLock::new();
+
+fn activity() -> std::sync::MutexGuard<'static, PlaybackActivity> {
+    PLAYBACK_ACTIVITY.get_or_init(Default::default)
+        .lock().unwrap_or_else(|error| error.into_inner())
+}
 
 pub fn access_gate() -> Arc<tokio::sync::RwLock<()>> {
     ACCESS_GATE
@@ -19,40 +30,53 @@ pub fn set_playing(hash: &str, playing: bool) {
     if !valid_hash(hash) {
         return;
     }
-    let mut active = ACTIVE_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner());
-    let active = active.get_or_insert_with(HashSet::new);
+    let mut active = activity();
+    let hash = hash.to_ascii_lowercase();
     if playing {
-        active.insert(hash.to_ascii_lowercase());
+        active.abandoned.remove(&hash);
+        active.playing.insert(hash);
     } else {
-        active.remove(&hash.to_ascii_lowercase());
+        active.playing.remove(&hash);
     }
 }
 
+pub fn mark_abandoned(hash: &str) {
+    if valid_hash(hash) {
+        let mut active = activity();
+        let hash = hash.to_ascii_lowercase();
+        active.playing.remove(&hash);
+        active.abandoned.insert(hash);
+    }
+}
+
+pub(crate) fn abandoned_hashes() -> Vec<String> {
+    activity().abandoned.iter().cloned().collect()
+}
+
+pub(crate) fn is_abandoned(hash: &str) -> bool {
+    activity().abandoned.contains(hash)
+}
+
+pub(crate) fn clear_abandoned(hash: &str) {
+    activity().abandoned.remove(hash);
+}
+
 pub fn is_playing(hash: &str) -> bool {
-    ACTIVE_PLAYBACK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|active| active.contains(&hash.to_ascii_lowercase()))
+    activity().playing.contains(&hash.to_ascii_lowercase())
 }
 
 pub fn playing_hashes() -> Vec<String> {
-    ACTIVE_PLAYBACK
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map(|active| active.iter().cloned().collect())
-        .unwrap_or_default()
+    activity().playing.iter().cloned().collect()
 }
 
 /// Call only after both the player and embedded server have stopped.
 pub fn clear_playing_after_shutdown() {
-    *ACTIVE_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *activity() = PlaybackActivity::default();
 }
 
 pub fn remove_inactive_file(hash: &str, path: &Path) -> std::io::Result<bool> {
-    let active = ACTIVE_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner());
-    if active.as_ref().is_some_and(|active| active.contains(hash)) {
+    let active = activity();
+    if active.playing.contains(hash) {
         return Ok(false);
     }
     std::fs::remove_file(path)?;
@@ -60,8 +84,8 @@ pub fn remove_inactive_file(hash: &str, path: &Path) -> std::io::Result<bool> {
 }
 
 pub fn remove_inactive_directory(hash: &str, path: &Path) -> std::io::Result<bool> {
-    let active = ACTIVE_PLAYBACK.lock().unwrap_or_else(|e| e.into_inner());
-    if active.as_ref().is_some_and(|active| active.contains(hash)) {
+    let active = activity();
+    if active.playing.contains(hash) {
         return Ok(false);
     }
     std::fs::remove_dir_all(path)?;
@@ -74,7 +98,9 @@ pub async fn guard_request(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use futures_util::StreamExt;
+    crate::startup_ranges::http_request_stage(&request, "waiting_for_cache_read");
     let guard = access_gate().read_owned().await;
+    crate::startup_ranges::http_request_stage(&request, "cache_read_acquired");
     let response = next.run(request).await;
     let (parts, body) = response.into_parts();
     let stream = futures_util::stream::unfold(

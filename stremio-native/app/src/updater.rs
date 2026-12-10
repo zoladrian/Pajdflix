@@ -1,24 +1,29 @@
 use std::{
+    io::Read,
     path::PathBuf,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
-use self_update::{backends::github::ReleaseList, update::Release};
+use self_update::{
+    backends::github::{ReleaseList, Update},
+    update::Release,
+};
 use slint::{ComponentHandle, Weak};
 use tokio::task::JoinHandle;
 
 use crate::{MainWindow, tray};
 
-const REPOSITORY_OWNER: &str = "perpetus";
-const REPOSITORY_NAME: &str = "stremio-native";
-// Pajdflix 1.0.0 has no release channel of its own. Upstream versions are not
-// Pajdflix updates, even when their version numbers are greater than ours.
-const UPDATES_ENABLED: bool = false;
+const REPOSITORY_OWNER: &str = "zoladrian";
+const REPOSITORY_NAME: &str = "Pajdflix";
+const WINDOWS_ASSET_IDENTIFIER: &str = "stremio-native";
+const WINDOWS_INSTALLER_NAME: &str = "stremio-installer";
+const UPDATES_ENABLED: bool = true;
 
 #[derive(Clone)]
 struct AvailableUpdate {
@@ -183,11 +188,13 @@ pub(crate) fn setup(
         }
     });
 
-    let _scheduled_updater = updater;
-    let _scheduled_views = views;
-    // This private build must not contact the public GitHub release channel
-    // or replace itself with an upstream installer.
-    let scheduled_check = tokio::spawn(async {});
+    let scheduled_updater = updater;
+    let scheduled_views = views;
+    let scheduled_check = tokio::spawn(async move {
+        // Avoid competing with first paint and stream-server startup.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        scheduled_updater.check(scheduled_views).await;
+    });
 
     UpdaterHandle { scheduled_check }
 }
@@ -216,7 +223,7 @@ impl Updater {
 
     async fn check(&self, views: UpdateViews) {
         if !UPDATES_ENABLED {
-            tracing::info!("application_update_check_disabled_no_pajdflix_channel");
+            tracing::info!("application_update_check_disabled");
             return;
         }
         let Some(_busy) = self.try_begin() else {
@@ -317,7 +324,7 @@ impl Updater {
                     "application installer staged; shutting down before launch"
                 );
                 let _ = slint::invoke_from_event_loop(|| {
-                    let _ = slint::quit_event_loop();
+                    tray::request_application_quit("application update");
                 });
             }
             Err(error) => {
@@ -340,7 +347,7 @@ fn fetch_latest_stable() -> Result<Option<AvailableUpdate>> {
     let release = latest_stable_release(releases, env!("CARGO_PKG_VERSION"));
 
     Ok(release.map(|release| AvailableUpdate {
-        can_install: false,
+        can_install: has_native_installer(&release),
         release,
     }))
 }
@@ -372,8 +379,75 @@ fn is_stable(version: &str) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn stage_installer(_version: &str) -> Result<PathBuf> {
-    bail!("this private build does not install upstream releases")
+fn has_native_installer(release: &Release) -> bool {
+    release
+        .asset_for(self_update::get_target(), Some(WINDOWS_ASSET_IDENTIFIER))
+        .is_some()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn has_native_installer(_release: &Release) -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn stage_installer(version: &str) -> Result<PathBuf> {
+    let update_dir = crate::paths::get().updates().join(display_version(version));
+    if update_dir.exists() {
+        std::fs::remove_dir_all(&update_dir)
+            .with_context(|| format!("failed to clear {}", update_dir.display()))?;
+    }
+    std::fs::create_dir_all(&update_dir)
+        .with_context(|| format!("failed to create {}", update_dir.display()))?;
+    let installer = update_dir.join("stremio-installer.exe");
+    let tag = canonical_release_tag(version);
+
+    let status = Update::configure()
+        .repo_owner(REPOSITORY_OWNER)
+        .repo_name(REPOSITORY_NAME)
+        .target(self_update::get_target())
+        .identifier(WINDOWS_ASSET_IDENTIFIER)
+        .target_version_tag(&tag)
+        .current_version(env!("CARGO_PKG_VERSION"))
+        .bin_name(WINDOWS_INSTALLER_NAME)
+        .bin_path_in_archive("stremio-installer.exe")
+        .bin_install_path(&installer)
+        .show_download_progress(false)
+        .show_output(false)
+        .no_confirm(true)
+        .build()
+        .context("invalid GitHub updater configuration")?
+        .update()
+        .context("self_update failed to stage the installer")?;
+
+    if !status.updated() && !installer.is_file() {
+        bail!("self_update did not stage the installer");
+    }
+    verify_windows_installer(&installer)?;
+
+    Ok(installer)
+}
+
+#[cfg(target_os = "windows")]
+fn verify_windows_installer(path: &std::path::Path) -> Result<()> {
+    let metadata = std::fs::metadata(path)
+        .with_context(|| format!("failed to stat staged installer {}", path.display()))?;
+    if metadata.len() < 64 * 1024 {
+        bail!(
+            "staged installer is too small ({} bytes): {}",
+            metadata.len(),
+            path.display()
+        );
+    }
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open staged installer {}", path.display()))?;
+    let mut magic = [0_u8; 2];
+    file.read_exact(&mut magic)
+        .with_context(|| format!("failed to read staged installer {}", path.display()))?;
+    if &magic != b"MZ" {
+        bail!("staged installer is not a Windows PE executable: {}", path.display());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -556,8 +630,9 @@ mod tests {
 
     #[test]
     fn updater_targets_the_published_repository() {
-        assert_eq!(REPOSITORY_OWNER, "perpetus");
-        assert_eq!(REPOSITORY_NAME, "stremio-native");
+        assert_eq!(REPOSITORY_OWNER, "zoladrian");
+        assert_eq!(REPOSITORY_NAME, "Pajdflix");
+        assert!(UPDATES_ENABLED);
     }
 
     #[test]

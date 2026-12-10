@@ -244,15 +244,17 @@ export component MetaPreview inherits Rectangle {
     in property <bool> watched: false;
     in property <bool> show-title-action: false;
     in property <bool> show-ratings: false;
-    in property <bool> liked: false;
-    in property <bool> loved: false;
+    in property <bool> follow-series: false;
+    in property <bool> following: false;
+    in property <int> reaction: 0;
     in property <bool> ratings-enabled: true;
     in property <bool> show-share: false;
     callback trailer-requested;
     callback library-requested(bool);
     callback watched-requested(bool);
     callback show-requested;
-    callback rating-requested(string, bool);
+    callback reaction-requested(int);
+    callback follow-requested(bool);
     callback share-requested;
     callback imdb-requested;
     callback link-selected(string);
@@ -312,7 +314,7 @@ export component MetaPreview inherits Rectangle {
                 }
             }
 
-            if (root.runtime != "" || root.release-info != "" || root.imdb-label != "") : Rectangle {
+            if (root.runtime != "" || root.release-info != "") : Rectangle {
                 height: 3 * root.unit;
                 background: transparent;
 
@@ -334,202 +336,211 @@ export component MetaPreview inherits Rectangle {
                         font-weight: 600;
                         vertical-alignment: center;
                     }
-                    if (root.imdb-label != "") : imdb-button := ButtonSurface {
-                        width: imdb-measure.preferred-width + 4.2 * root.unit;
-                        height: 3 * root.unit;
-                        border-width: 0px;
-                        background: transparent;
-                        accessible-name: "IMDb " + root.imdb-label;
-                        clicked => { root.imdb-requested(); }
+                }
+            }
 
-                        Text {
-                            x: 0px;
-                            y: 0px;
-                            width: imdb-measure.preferred-width;
-                            height: parent.height;
-                            text: root.imdb-label;
-                            color: Theme.primary-foreground;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-                        Image {
-                            x: imdb-measure.preferred-width + 0.6 * root.unit;
-                            y: (parent.height - self.height) / 2;
-                            width: 2.8 * root.unit;
-                            height: 2.8 * root.unit;
-                            source: @image-url("../assets/images/icons/imdb.svg");
-                            colorize: Theme.imdb;
-                            image-fit: contain;
-                        }
+            if (root.imdb-label != "") : HorizontalLayout {
+                alignment: start;
+                ButtonSurface {
+                    width: imdb-measure.preferred-width + 4.2 * root.unit;
+                    height: 3.2 * root.unit;
+                    border-width: 0px;
+                    background: transparent;
+                    accessible-name: "IMDb " + root.imdb-label;
+                    clicked => { root.imdb-requested(); }
 
-                        imdb-measure := Text {
-                            visible: false;
-                            text: root.imdb-label;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                        }
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        width: imdb-measure.preferred-width;
+                        height: parent.height;
+                        text: root.imdb-label;
+                        color: Theme.primary-foreground;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Image {
+                        x: imdb-measure.preferred-width + 0.6 * root.unit;
+                        y: (parent.height - self.height) / 2;
+                        width: 3.2 * root.unit;
+                        height: 3.2 * root.unit;
+                        source: @image-url("../assets/images/icons/imdb.svg");
+                        colorize: Theme.imdb;
+                        image-fit: contain;
                     }
 
-                    if (root.rt-rating != "") : Rectangle {
-                        width: rt-measure.preferred-width + 2.0 * root.unit;
-                        height: 3 * root.unit;
-                        background: transparent;
-
-                        Text {
-                            x: 0px;
-                            y: 0px;
-                            width: rt-measure.preferred-width;
-                            height: parent.height;
-                            text: root.rt-rating;
-                            color: Theme.primary-foreground;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-                        Image {
-                            x: rt-measure.preferred-width + 0.6 * root.unit;
-                            y: (parent.height - self.height) / 2 + 0.15 * root.unit;
-                            width: 1.35 * root.unit;
-                            height: 1.35 * root.unit;
-                            source: @image-url("../assets/images/icons/rotten-tomatoes.svg");
-                            image-fit: contain;
-                        }
-                        rt-measure := Text {
-                            visible: false;
-                            text: root.rt-rating;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                        }
+                    imdb-measure := Text {
+                        visible: false;
+                        text: root.imdb-label;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
                     }
+                }
+            }
 
-                    if (root.metacritic-rating != "") : Rectangle {
-                        width: mc-measure.preferred-width + 2.0 * root.unit;
-                        height: 3 * root.unit;
-                        background: transparent;
+            if (root.rt-rating != "" || root.metacritic-rating != "" || root.letterboxd-rating != ""
+                || root.anilist-rating != "" || root.kitsu-rating != "") : HorizontalLayout {
+                spacing: 0.55 * root.unit;
+                alignment: start;
+                if (root.rt-rating != "") : Rectangle {
+                    width: rt-measure.preferred-width + 2.1 * root.unit;
+                    height: 3 * root.unit;
+                    background: transparent;
 
-                        Text {
-                            x: 0px;
-                            y: 0px;
-                            width: mc-measure.preferred-width;
-                            height: parent.height;
-                            text: root.metacritic-rating;
-                            color: Theme.primary-foreground;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-                        Image {
-                            x: mc-measure.preferred-width + 0.6 * root.unit;
-                            y: (parent.height - self.height) / 2 + 0.15 * root.unit;
-                            width: 1.35 * root.unit;
-                            height: 1.35 * root.unit;
-                            source: @image-url("../assets/images/icons/metacritic.svg");
-                            colorize: Theme.metacritic;
-                            image-fit: contain;
-                        }
-                        mc-measure := Text {
-                            visible: false;
-                            text: root.metacritic-rating;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                        }
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        width: rt-measure.preferred-width;
+                        height: parent.height;
+                        text: root.rt-rating;
+                        color: Theme.primary-foreground;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
+                        vertical-alignment: center;
                     }
-
-                    if (root.letterboxd-rating != "") : Rectangle {
-                        width: lb-measure.preferred-width + 2.2 * root.unit;
-                        height: 3 * root.unit;
-                        background: transparent;
-
-                        Text {
-                            x: 0px;
-                            y: 0px;
-                            width: lb-measure.preferred-width;
-                            height: parent.height;
-                            text: root.letterboxd-rating;
-                            color: Theme.primary-foreground;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-                        Image {
-                            x: lb-measure.preferred-width + 0.6 * root.unit;
-                            y: (parent.height - self.height) / 2 + 0.15 * root.unit;
-                            width: 1.5 * root.unit;
-                            height: 1.25 * root.unit;
-                            source: @image-url("../assets/images/icons/letterboxd.svg");
-                            image-fit: contain;
-                        }
-                        lb-measure := Text {
-                            visible: false;
-                            text: root.letterboxd-rating;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                        }
+                    Image {
+                        x: rt-measure.preferred-width + 0.6 * root.unit;
+                        y: (parent.height - self.height) / 2;
+                        width: 1.5 * root.unit;
+                        height: 1.5 * root.unit;
+                        source: @image-url("../assets/images/icons/rotten-tomatoes.svg");
+                        image-fit: contain;
                     }
-
-                    if (root.anilist-rating != "") : Rectangle {
-                        width: ani-measure.preferred-width + 2.0 * root.unit;
-                        height: 3 * root.unit;
-                        background: transparent;
-
-                        Text {
-                            x: 0px;
-                            y: 0px;
-                            width: ani-measure.preferred-width;
-                            height: parent.height;
-                            text: root.anilist-rating;
-                            color: Theme.primary-foreground;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-                        Image {
-                            x: ani-measure.preferred-width + 0.6 * root.unit;
-                            y: (parent.height - self.height) / 2 + 0.18 * root.unit;
-                            width: 1.35 * root.unit;
-                            height: 1.35 * root.unit;
-                            source: @image-url("../assets/images/icons/anilist.svg");
-                            image-fit: contain;
-                        }
-                        ani-measure := Text {
-                            visible: false;
-                            text: root.anilist-rating;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                        }
+                    rt-measure := Text {
+                        visible: false;
+                        text: root.rt-rating;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
                     }
+                }
 
-                    if (root.kitsu-rating != "") : Rectangle {
-                        width: kit-measure.preferred-width + 2.0 * root.unit;
-                        height: 3 * root.unit;
-                        background: transparent;
+                if (root.metacritic-rating != "") : Rectangle {
+                    width: mc-measure.preferred-width + 2.1 * root.unit;
+                    height: 3 * root.unit;
+                    background: transparent;
 
-                        Text {
-                            x: 0px;
-                            y: 0px;
-                            width: kit-measure.preferred-width;
-                            height: parent.height;
-                            text: root.kitsu-rating;
-                            color: Theme.primary-foreground;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-                        Image {
-                            x: kit-measure.preferred-width + 0.6 * root.unit;
-                            y: (parent.height - self.height) / 2 + 0.18 * root.unit;
-                            width: 1.35 * root.unit;
-                            height: 1.35 * root.unit;
-                            source: @image-url("../assets/images/icons/kitsu.svg");
-                            image-fit: contain;
-                        }
-                        kit-measure := Text {
-                            visible: false;
-                            text: root.kitsu-rating;
-                            font-size: 1.25 * root.unit;
-                            font-weight: 600;
-                        }
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        width: mc-measure.preferred-width;
+                        height: parent.height;
+                        text: root.metacritic-rating;
+                        color: Theme.primary-foreground;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Image {
+                        x: mc-measure.preferred-width + 0.6 * root.unit;
+                        y: (parent.height - self.height) / 2;
+                        width: 1.5 * root.unit;
+                        height: 1.5 * root.unit;
+                        source: @image-url("../assets/images/icons/metacritic.svg");
+                        colorize: Theme.metacritic;
+                        image-fit: contain;
+                    }
+                    mc-measure := Text {
+                        visible: false;
+                        text: root.metacritic-rating;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
+                    }
+                }
+
+                if (root.letterboxd-rating != "") : Rectangle {
+                    width: lb-measure.preferred-width + 2.2 * root.unit;
+                    height: 3 * root.unit;
+                    background: transparent;
+
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        width: lb-measure.preferred-width;
+                        height: parent.height;
+                        text: root.letterboxd-rating;
+                        color: Theme.primary-foreground;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Image {
+                        x: lb-measure.preferred-width + 0.6 * root.unit;
+                        y: (parent.height - self.height) / 2;
+                        width: 1.5 * root.unit;
+                        height: 1.25 * root.unit;
+                        source: @image-url("../assets/images/icons/letterboxd.svg");
+                        image-fit: contain;
+                    }
+                    lb-measure := Text {
+                        visible: false;
+                        text: root.letterboxd-rating;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
+                    }
+                }
+
+                if (root.anilist-rating != "") : Rectangle {
+                    width: ani-measure.preferred-width + 2.1 * root.unit;
+                    height: 3 * root.unit;
+                    background: transparent;
+
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        width: ani-measure.preferred-width;
+                        height: parent.height;
+                        text: root.anilist-rating;
+                        color: Theme.primary-foreground;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Image {
+                        x: ani-measure.preferred-width + 0.6 * root.unit;
+                        y: (parent.height - self.height) / 2;
+                        width: 1.5 * root.unit;
+                        height: 1.5 * root.unit;
+                        source: @image-url("../assets/images/icons/anilist.svg");
+                        image-fit: contain;
+                    }
+                    ani-measure := Text {
+                        visible: false;
+                        text: root.anilist-rating;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
+                    }
+                }
+
+                if (root.kitsu-rating != "") : Rectangle {
+                    width: kit-measure.preferred-width + 2.1 * root.unit;
+                    height: 3 * root.unit;
+                    background: transparent;
+
+                    Text {
+                        x: 0px;
+                        y: 0px;
+                        width: kit-measure.preferred-width;
+                        height: parent.height;
+                        text: root.kitsu-rating;
+                        color: Theme.primary-foreground;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
+                        vertical-alignment: center;
+                    }
+                    Image {
+                        x: kit-measure.preferred-width + 0.6 * root.unit;
+                        y: (parent.height - self.height) / 2;
+                        width: 1.5 * root.unit;
+                        height: 1.5 * root.unit;
+                        source: @image-url("../assets/images/icons/kitsu.svg");
+                        image-fit: contain;
+                    }
+                    kit-measure := Text {
+                        visible: false;
+                        text: root.kitsu-rating;
+                        font-size: 1.4 * root.unit;
+                        font-weight: 700;
                     }
                 }
             }
@@ -639,18 +650,22 @@ export component MetaPreview inherits Rectangle {
                         active: root.in-library
                     },
                     {
-                        id: "watched",
-                        label: root.watched ? @tr("MARK_AS_UNWATCHED" => "Mark as Unwatched") : @tr("MARK_AS_WATCHED" => "Mark as Watched"),
-                        icon: root.watched
+                        id: root.follow-series ? "follow" : "watched",
+                        label: root.follow-series
+                            ? (root.following ? @tr("Unfollow series") : @tr("Follow series"))
+                            : (root.watched ? @tr("MARK_AS_UNWATCHED" => "Mark as Unwatched") : @tr("MARK_AS_WATCHED" => "Mark as Watched")),
+                        icon: (root.follow-series ? root.following : root.watched)
                             ? @image-url("../assets/images/icons/eye-off.svg")
                             : @image-url("../assets/images/icons/eye.svg"),
-                        disabled: false,
-                        active: root.watched
+                        disabled: root.follow-series && !root.ratings-enabled,
+                        active: root.follow-series ? root.following : root.watched
                     }
                 ];
                 action-triggered(id) => {
                     if (id == "library") {
                         root.library-requested(!root.in-library);
+                    } else if (id == "follow") {
+                        root.follow-requested(!root.following);
                     } else if (id == "watched") {
                         root.watched-requested(!root.watched);
                     }
@@ -670,25 +685,25 @@ export component MetaPreview inherits Rectangle {
                 items: [
                     {
                         id: "like",
-                        label: root.liked ? @tr("Unlike") : @tr("Like"),
-                        icon: root.liked
+                        label: root.reaction == 1 ? @tr("Unlike") : @tr("Like"),
+                        icon: root.reaction == 1
                             ? @image-url("../assets/images/icons/thumbs-up.svg")
                             : @image-url("../assets/images/icons/thumbs-up-outline.svg"),
                         disabled: !root.ratings-enabled,
-                        active: root.liked
+                        active: root.reaction == 1
                     },
                     {
-                        id: "love",
-                        label: root.loved ? @tr("Unlove") : @tr("Love"),
-                        icon: root.loved
-                            ? @image-url("../assets/images/icons/heart.svg")
-                            : @image-url("../assets/images/icons/heart-outline.svg"),
+                        id: "dislike",
+                        label: root.reaction == -1 ? @tr("Remove dislike") : @tr("Dislike"),
+                        icon: root.reaction == -1
+                            ? @image-url("../assets/images/icons/thumbs-down.svg")
+                            : @image-url("../assets/images/icons/thumbs-down-outline.svg"),
                         disabled: !root.ratings-enabled,
-                        active: root.loved
+                        active: root.reaction == -1
                     }
                 ];
                 action-triggered(id) => {
-                    root.rating-requested(id, id == "like" ? !root.liked : !root.loved);
+                    root.reaction-requested(id == "like" ? 1 : -1);
                 }
             }
 

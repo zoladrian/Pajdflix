@@ -22,7 +22,7 @@ struct Entry {
 pub struct FileScanner {
     entries: Mutex<HashMap<PathBuf, Arc<Mutex<Option<Entry>>>>>,
 }
-fn fingerprint(path: &Path) -> Result<Fingerprint> {
+fn regular_file_metadata(path: &Path) -> Result<std::fs::Metadata> {
     let metadata = std::fs::symlink_metadata(path)?;
     ensure!(
         metadata.is_file() && !metadata.file_type().is_symlink(),
@@ -36,6 +36,18 @@ fn fingerprint(path: &Path) -> Result<Fingerprint> {
             "scan target is a reparse point"
         );
     }
+    Ok(metadata)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn validate_completed_media(path: &Path, expected_length: u64) -> Result<()> {
+    let metadata = regular_file_metadata(path)?;
+    ensure!(metadata.len() == expected_length, "completed media has an unexpected length");
+    Ok(())
+}
+
+fn fingerprint(path: &Path) -> Result<Fingerprint> {
+    let metadata = regular_file_metadata(path)?;
     Ok(Fingerprint {
         length: metadata.len(),
         modified: metadata.modified()?,
@@ -123,6 +135,17 @@ async fn scan_with_defender(_path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_media_requires_a_regular_file_of_the_expected_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fixture.mkv");
+        std::fs::write(&path, b"video").unwrap();
+        assert!(validate_completed_media(&path, 5).is_ok());
+        assert!(validate_completed_media(&path, 6).is_err());
+        assert!(validate_completed_media(dir.path(), 5).is_err());
+        assert!(validate_completed_media(&dir.path().join("missing.mkv"), 5).is_err());
+    }
     #[tokio::test]
     async fn failed_scan_is_never_treated_as_clean() {
         let dir = tempfile::tempdir().unwrap();

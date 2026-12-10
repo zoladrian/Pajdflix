@@ -374,6 +374,7 @@ pub(crate) fn project_catalog_section(
         items: ModelRc::new(slint::VecModel::from(cards)),
         is_continue_watching: false,
         poster_shape: poster_shape.into(),
+        ..Default::default()
     })
 }
 
@@ -444,6 +445,13 @@ pub(crate) fn catalog_media_card(item: &MetaItemPreview) -> MediaCardItem {
             .into(),
         poster: crate::image_cache::get_cached_image(&item.poster),
         description: item.release_info.as_deref().unwrap_or_default().into(),
+        imdb_rating: crate::home_catalogs::rating(item)
+            .map(|value| format!("{value:.1}").replace('.', ","))
+            .unwrap_or_default()
+            .into(),
+        rt_rating: crate::ratings::cached_poster_rt(item.id.as_str()).into(),
+        // Catalog posters show IMDb + RT only; Metacritic stays on the detail page.
+        metacritic_rating: "".into(),
         show_checkmark: false,
         show_progress: false,
         progress_value: 0.0,

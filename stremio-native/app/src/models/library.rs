@@ -258,6 +258,10 @@ pub fn setup(
             let media_type = media_type.to_string();
             let video_id = (!video_id.is_empty()).then(|| video_id.to_string());
             if let Some(ui) = ui_weak.upgrade() {
+                if media_type == "series" && let Some(video_id) = video_id.as_deref() {
+                    super::details::open_episode_details(&ui, &runtime, &navigation, &id, video_id);
+                    return;
+                }
                 open_details_route(&ui, &runtime, &navigation, &id);
             }
             load_meta_details_for_video(&runtime, id, Some(media_type), video_id);
@@ -314,23 +318,28 @@ pub fn setup(
         let runtime = runtime.clone();
         let ui_weak = ui_weak.clone();
         let navigation = navigation.clone();
-        move |id| {
+        move |id, clicked_video_id| {
             let id = id.to_string();
-            let saved_stream = runtime.model().ok().and_then(|model| {
+            let Some((media_type, video_id, saved_stream)) = runtime.model().ok().and_then(|model| {
                 let item = model.ctx.library.items.get(&id)?;
-                let video_id = item.state.video_id.as_ref()?;
-                model
-                    .ctx
-                    .streams
-                    .items
-                    .get(&StreamsItemKey {
-                        meta_id: id.clone(),
-                        video_id: video_id.clone(),
-                    })
-                    .cloned()
-            });
-            if let (Some(ui), Some(saved_stream)) = (ui_weak.upgrade(), saved_stream) {
+                let video_id = if clicked_video_id.is_empty() {
+                    item.state.video_id.clone()?
+                } else {
+                    clicked_video_id.to_string()
+                };
+                let saved_stream = model.ctx.streams.items.get(&StreamsItemKey {
+                    meta_id: id.clone(),
+                    video_id: video_id.clone(),
+                }).cloned();
+                Some((item.r#type.clone(), video_id, saved_stream))
+            }) else {
+                return;
+            };
+            let Some(ui) = ui_weak.upgrade() else { return; };
+            if let Some(saved_stream) = saved_stream {
                 crate::deep_link::open_saved_stream(&ui, &runtime, &navigation, saved_stream);
+            } else if media_type == "series" {
+                super::details::open_episode_details(&ui, &runtime, &navigation, &id, &video_id);
             }
         }
     });
@@ -453,17 +462,16 @@ pub fn sync<F: LibraryFilter>(
         let mut visible_items = Vec::with_capacity(raw_items.len());
         for item in raw_items {
             let progress = item.progress();
+            let video_id = library_details_video_id(
+                item.state.video_id.as_deref(),
+                item.state.time_offset,
+                item.behavior_hints.default_video_id.as_deref(),
+                !continue_watching_mode,
+            );
             visible_items.push(MediaCardItem {
                 id: item.id.as_str().into(),
                 media_type: item.r#type.as_str().into(),
-                video_id: library_details_video_id(
-                    item.state.video_id.as_deref(),
-                    item.state.time_offset,
-                    item.behavior_hints.default_video_id.as_deref(),
-                    !continue_watching_mode,
-                )
-                .unwrap_or_default()
-                .into(),
+                video_id: video_id.unwrap_or_default().into(),
                 title: crate::localized_titles::display(&item.id, &item.name).into(),
                 poster_url: item
                     .poster
@@ -473,6 +481,9 @@ pub fn sync<F: LibraryFilter>(
                     .into(),
                 poster: crate::image_cache::get_cached_image(&item.poster),
                 description: item.r#type.as_str().into(),
+                imdb_rating: "".into(),
+                rt_rating: "".into(),
+                metacritic_rating: "".into(),
                 show_checkmark: item.watched(),
                 show_progress: progress > 0.0,
                 progress_value: (progress / 100.0).clamp(0.0, 1.0) as f32,
@@ -484,10 +495,10 @@ pub fn sync<F: LibraryFilter>(
                         .min(99),
                 )
                 .unwrap_or(99),
-                can_play: item.state.video_id.as_ref().is_some_and(|video_id| {
+                can_play: video_id.or(item.state.video_id.as_deref()).is_some_and(|video_id| {
                     saved_stream_keys.contains(&StreamsItemKey {
                         meta_id: item.id.clone(),
-                        video_id: video_id.clone(),
+                        video_id: video_id.to_owned(),
                     })
                 }),
             });

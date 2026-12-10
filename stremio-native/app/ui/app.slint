@@ -4,6 +4,8 @@ import { Sidebar } from "components/sidebar.slint";
 import { MediaCardItem } from "components/media_card.slint";
 import { SearchBox, SearchSuggestion } from "components/search.slint";
 import { ButtonSurface, MenuButton, PillButton, IconAction, IconActionPair } from "components/button.slint";
+import { PajdflixIntro } from "components/brand_animations.slint";
+import { StartupSourceRow } from "components/startup_source_panel.slint";
 import { Checkbox } from "components/checkbox.slint";
 import { RadioButton } from "components/radio_button.slint";
 import { NumberInput } from "components/number_input.slint";
@@ -31,8 +33,9 @@ import { LibraryPage, LibraryRow } from "pages/library.slint";
 import { AddonsPage, AddonItem } from "pages/addons.slint";
 import { DetailsPage, StreamLink, EpisodeItem } from "pages/details.slint";
 import { SettingsPage, OmniphonyAudioSettings } from "pages/settings.slint";
+import { ChipOption } from "components/types.slint";
 import { ThemePage } from "pages/theme.slint";
-import { PlayerPage, CastDevice } from "pages/player.slint";
+import { PlayerPage, CastDevice, StartupDownload } from "pages/player.slint";
 import { ProfilePicker, ProfileItem } from "components/profile_picker.slint";
 import { ProfileManager } from "components/profile_manager.slint";
 import { IntegrationsManager } from "components/integrations_manager.slint";
@@ -92,7 +95,7 @@ component GuideSectionTitle inherits Text {
 }
 
 export { ColorUtils, ParsedColor, CursorSample, SavedGradient }
-export { Theme, IconData, MediaCardItem, StreamLink, EpisodeItem, CastDevice, BoardSection, DiscoverRow, LibraryRow, AddonItem, CalendarRow, CalendarCell, CalendarMediaItem, SearchSuggestion, DownloadItem, HotkeyItem }
+export { Theme, IconData, MediaCardItem, StreamLink, EpisodeItem, CastDevice, StartupDownload, BoardSection, DiscoverRow, LibraryRow, AddonItem, CalendarRow, CalendarCell, CalendarMediaItem, SearchSuggestion, DownloadItem, HotkeyItem }
 
 // Windows drives the notification area itself and renders this panel instead of
 // the platform menu; see `tray/windows.rs`.
@@ -179,7 +182,6 @@ export component AppTray inherits SystemTrayIcon {
 export component MainWindow inherits Window {
     title: "Pajdflix";
     icon: @image-url("assets/images/app_icon.png");
-    full-screen: true;
     preferred-width: 1280px;
     preferred-height: 720px;
     min-width: 1000px;
@@ -190,6 +192,8 @@ export component MainWindow inherits Window {
     forward-focus: app-shortcuts;
     property <length> ui-unit: root.width >= 2800px ? 18px :
         (root.width >= 2200px ? 16px : (root.width >= 1600px ? 15px : 14px));
+    in property <bool> brand-motion-enabled: true;
+    in-out property <bool> intro-active: false;
     in-out property <bool> profile-menu-open: false;
     in-out property <bool> hotkey-editor-open: false;
     in-out property <[HotkeyItem]> hotkey-items: [];
@@ -440,6 +444,10 @@ export component MainWindow inherits Window {
     in-out property <[StreamLink]> stream-links: [];
     in-out property <[string]> detail-stream-qualities: [];
     in-out property <string> detail-active-stream-quality: "";
+    in-out property <bool> detail-quality-range-active;
+    in-out property <int> detail-quality-range-minimum;
+    in-out property <int> detail-quality-range-maximum;
+    in-out property <[string]> detail-quality-range-levels;
     in-out property <[string]> detail-stream-versions: [];
     in-out property <string> detail-active-stream-version: "";
     in-out property <bool> detail-can-watch: false;
@@ -621,7 +629,21 @@ export component MainWindow inherits Window {
     in-out property <[string]> detail-episode-names: [];
     in-out property <int> detail-active-episode-idx: 0;
     in-out property <bool> detail-is-in-library: false;
-    in-out property <bool> detail-notifications-enabled: true;
+    in-out property <string> title-activity-profile: "";
+    in-out property <bool> title-activity-ready: false;
+    in-out property <string> title-activity-error: "";
+    in-out property <string> detail-action-id: "";
+    in-out property <string> detail-action-type: "";
+    in-out property <int> detail-reaction: 0;
+    in-out property <bool> detail-following: false;
+    in-out property <string> episode-alert-id: "";
+    in-out property <string> episode-alert-video-id: "";
+    in-out property <string> episode-alert-text: "";
+    callback title-activity-profile-changed(string);
+    callback title-activity-project();
+    callback title-reaction-requested(int);
+    callback title-follow-requested(bool);
+    callback episode-alert-action(bool);
     in-out property <image> detail-background;
     in-out property <string> detail-background-url: "";
     in-out property <[EpisodeItem]> detail-episodes: [];
@@ -636,7 +658,7 @@ export component MainWindow inherits Window {
     callback details-copy-download-link(string);
     callback details-toggle-season-watched(int);
     callback details-manual-episode-selected(int, int);
-    callback details-share-copy(string);
+    callback details-share-copy(string) -> bool;
     callback details-share-social(string, string);
     callback details-ranking-mode-changed(string);
     callback details-show-filtered-changed(bool);
@@ -645,12 +667,25 @@ export component MainWindow inherits Window {
     in property <bool> show-player: false;
     in-out property <string> player-title: "";
     in-out property <string> player-stream-name: "";
+    in-out property <string> player-video-quality: "";
+    in-out property <string> player-torrent-decision: "";
+    in-out property <string> player-torrent-metrics: "";
     in-out property <image> player-poster-image;
     in-out property <image> player-video-frame;
     in-out property <bool> player-has-video-frame: false;
     in-out property <bool> player-loading: false;
+    in-out property <bool> player-searching-sources: false;
+    in-out property <bool> player-play-when-ready: false;
+    changed player-has-video-frame => {
+        if (root.player-has-video-frame) {
+            root.player-searching-sources = false;
+        }
+    }
     in-out property <bool> player-buffering: false;
     in-out property <float> player-buffering-percent: 0.0;
+    in-out property <StartupDownload> player-startup-download;
+    in-out property <[StartupSourceRow]> player-startup-source-rows;
+    in-out property <string> player-startup-source-scale;
     in-out property <bool> player-paused: true;
     in-out property <float> player-volume: 1.0;
     in-out property <bool> player-muted: false;
@@ -658,9 +693,12 @@ export component MainWindow inherits Window {
     // Total duration in seconds, so OS media-control seek requests (which are
     // absolute) can be converted back to the 0..1 fraction `player-seek` takes.
     in-out property <float> player-duration-seconds: 0.0;
+    in-out property <float> player-startup-position-seconds: 0.0;
+    in-out property <float> player-startup-duration-estimate: 0.0;
     in-out property <string> player-elapsed-time-str: "00:00";
     in-out property <string> player-total-time-str: "00:00";
     in-out property <[string]> player-subtitles-tracks: [];
+    in-out property <bool> player-manual-subdl-available: false;
     in-out property <[string]> player-subtitle-track-languages: [];
     in-out property <[string]> player-subtitle-track-origins: [];
     in-out property <[string]> player-subtitle-languages: [];
@@ -684,6 +722,8 @@ export component MainWindow inherits Window {
     in-out property <string> player-active-video-id: "";
     in-out property <int> player-active-episode-idx: 0;
     in-out property <bool> player-has-next-episode: false;
+    in-out property <bool> player-next-episode-preparation-finished: false;
+    in-out property <bool> player-season-preparation-enabled: true;
     in-out property <string> player-next-episode-title: "";
     in-out property <string> player-series-name: "";
     in-out property <string> player-next-series-name: "";
@@ -814,7 +854,15 @@ export component MainWindow inherits Window {
     in-out property <string> settings-external-player: "";
     in-out property <string> settings-audio-language: "English";
     in-out property <string> settings-preferred-polish-version: "Napisy";
+    in-out property <string> settings-playback-startup-mode: "Szybki (25 s bez postępu)";
+    in-out property <string> settings-playback-source-preference: "Automatycznie";
+    in-out property <[ChipOption]> settings-home-genres;
+    in-out property <[ChipOption]> settings-home-series-genres;
+    callback settings-toggle-home-genre(string);
+    callback settings-toggle-home-series-genre(string);
     callback settings-change-polish-version(string);
+    callback settings-change-playback-startup-mode(string);
+    callback settings-change-playback-source-preference(string);
     in-out property <string> settings-spatial-audio-mode: "Disabled";
     in-out property <string> settings-spatial-audio-status: "Spatial audio disabled";
     in-out property <bool> settings-omniphony-audio-available: false;
@@ -829,6 +877,7 @@ export component MainWindow inherits Window {
     in-out property <string> settings-streaming-https-endpoint: "Disabled";
     in-out property <string> settings-streaming-transcode-profile: "Disabled";
     in-out property <bool> settings-pause-on-minimize: false;
+    in-out property <bool> settings-playback-diagnostics: false;
     in-out property <bool> settings-quit-on-close: true;
     in-out property <bool> settings-export-loading: false;
     in-out property <int> settings-export-state: 0;
@@ -927,7 +976,7 @@ export component MainWindow inherits Window {
     in property <IconData> icon-eye;
     in property <IconData> icon-eye-off;
     in property <IconData> icon-clapperboard;
-    in-out property <bool> is-fullscreen: true;
+    in-out property <bool> is-fullscreen: false;
     // Native shortcuts run before Slint receives the key event. Expose the
     // actual editor focus for every text field, independent of IME support.
     out property <bool> text-input-focused: TextInputInterface.text-input-focused;
@@ -964,7 +1013,7 @@ export component MainWindow inherits Window {
     
     // Board page callback
     callback board-item-selected(string, string, string);
-    callback board-play-clicked(string);
+    callback board-play-clicked(string, string);
     callback remove-continue-watching(string);
     callback board-see-all-continue-watching();
     callback board-see-all-clicked(int);
@@ -1003,7 +1052,7 @@ export component MainWindow inherits Window {
     callback library-load-next-page();
     callback library-remove-item(string);
     callback library-watched-changed(string, bool);
-    callback library-play-item(string);
+    callback library-play-item(string, string);
     callback library-dismiss-item(string);
     callback library-local-add-root(string);
     callback library-local-rescan();
@@ -1028,14 +1077,16 @@ export component MainWindow inherits Window {
     // Details callbacks
     callback details-toggle-library();
     callback details-toggle-watched();
-    callback details-notifications-changed(bool);
     callback details-season-changed(int);
     callback details-season-step(int);
     callback details-episode-changed(int, string);
     callback play-stream(string);
+    callback play-stream-without-limit(string);
+    callback test-stream(string, bool);
     callback play-best-stream();
     callback details-stream-version-changed(string);
     callback details-stream-quality-changed(string);
+    callback details-quality-range-changed(int, int);
     callback details-stream-provider-changed();
     
     // Settings callbacks
@@ -1048,6 +1099,7 @@ export component MainWindow inherits Window {
     callback settings-change-torrent-profile(string);
     callback settings-change-hardware-acceleration(bool);
     callback settings-change-thumbnail-previews(bool);
+    callback settings-change-playback-diagnostics(bool);
     callback settings-clear-search-history();
     callback shutdown-server();
     callback tab-changed(int);
@@ -1076,10 +1128,14 @@ export component MainWindow inherits Window {
     // Player Callbacks
     callback player-toggle-pause();
     callback player-seek(float);
+    callback player-startup-seek(float);
+    callback player-refresh-startup-source-stats();
     callback player-seek-relative(float);
     callback player-change-volume(float);
     callback player-toggle-mute();
     callback player-change-subtitle(int);
+    callback player-retry-polish-subtitles();
+    callback player-use-manual-subdl();
     callback player-change-secondary-subtitle(int);
     callback player-change-audio(int);
     callback player-skip-segment();
@@ -1106,6 +1162,7 @@ export component MainWindow inherits Window {
     callback player-end-prompt-delete();
     callback player-end-prompt-keep();
     callback player-choose-another-stream();
+    callback player-reject-source(bool);
     callback player-return-to-details();
     callback player-seek-hover(float);
     callback player-seek-leave();
@@ -1118,6 +1175,9 @@ export component MainWindow inherits Window {
     callback player-cast-device(string);
     callback player-play-episode(int, string);
     callback player-next-episode();
+    callback player-prepare-next-episode();
+    callback player-season-preparation-changed(bool);
+    callback player-skip-next-episode-preparation();
     callback player-season-changed(int);
     callback player-season-step(int);
     callback player-mark-season-watched(int);
@@ -1125,9 +1185,6 @@ export component MainWindow inherits Window {
     callback player-play-saved-episode(string);
     callback player-toggle-fullscreen();
     callback player-close();
-    in-out property <string> country-confirmation-token: "";
-    in-out property <string> country-confirmation-title: "";
-    callback country-confirmation-answer(string, bool);
     callback player-activity();
     callback profile-picker-selected(string, string);
     callback profile-manager-create(string, string, string, string);
@@ -1217,9 +1274,11 @@ export component MainWindow inherits Window {
 
     changed effective-show-player => {
         if (root.effective-show-player) {
+            root.intro-active = false;
             root.close-player-menus();
             app-shortcuts.focus();
         } else {
+            root.player-play-when-ready = false;
             root.close-player-menus();
         }
     }
@@ -1268,8 +1327,9 @@ export component MainWindow inherits Window {
         KeyBinding {
             keys: @keys(Escape);
             enabled: !root.effective-show-player
-                && (root.shortcuts-modal-open || root.gamepad-modal-open);
+                && (root.intro-active || root.shortcuts-modal-open || root.gamepad-modal-open);
             activated => {
+                root.intro-active = false;
                 root.shortcuts-modal-open = false;
                 root.gamepad-modal-open = false;
                 app-shortcuts.focus();
@@ -1354,14 +1414,20 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    PillButton {
-                        unit: root.ui-unit;
-                        label: root.settings-children-recommendations ? "Dziecięce: włączone" : "Treści dziecięce";
-                        primary: root.settings-children-recommendations;
-                        outlined: !root.settings-children-recommendations;
-                        clicked => {
-                            root.settings-children-recommendations = !root.settings-children-recommendations;
-                            root.change-children-recommendations(root.settings-children-recommendations);
+                    HorizontalLayout {
+                        alignment: center;
+                        padding-top: 1 * root.ui-unit;
+                        padding-bottom: 1 * root.ui-unit;
+
+                        PillButton {
+                            unit: root.ui-unit;
+                            label: root.settings-children-recommendations ? "Dziecięce: włączone" : "Treści dziecięce";
+                            primary: root.settings-children-recommendations;
+                            outlined: !root.settings-children-recommendations;
+                            clicked => {
+                                root.settings-children-recommendations = !root.settings-children-recommendations;
+                                root.change-children-recommendations(root.settings-children-recommendations);
+                            }
                         }
                     }
 
@@ -1418,7 +1484,7 @@ export component MainWindow inherits Window {
                                 clicked => { root.player-toggle-fullscreen(); }
                             }
                              Image {
-                                source: @image-url("assets/images/icons/maximize.svg");
+                                source: root.is-fullscreen ? @image-url("assets/images/icons/minimize.svg") : @image-url("assets/images/icons/maximize.svg");
                                 width: 2 * root.ui-unit;
                                 height: 2 * root.ui-unit;
                                 x: (parent.width - self.width) / 2;
@@ -1703,6 +1769,44 @@ export component MainWindow inherits Window {
                 }
             }
 
+            if (root.episode-alert-text != "" || root.title-activity-error != "") : Rectangle {
+                height: 3.5 * root.ui-unit;
+                background: Theme.surface-light-30;
+
+                HorizontalLayout {
+                    padding-left: 2 * root.ui-unit;
+                    padding-right: root.ui-unit;
+                    spacing: root.ui-unit;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.title-activity-error != "" ? root.title-activity-error : root.episode-alert-text;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if (root.title-activity-error == "") : PillButton {
+                        unit: root.ui-unit;
+                        height: 2.5 * root.ui-unit;
+                        label: @tr("Open episode");
+                        clicked => { root.episode-alert-action(true); }
+                    }
+                    IconAction {
+                        unit: root.ui-unit;
+                        width: 3 * root.ui-unit;
+                        height: 3 * root.ui-unit;
+                        icon-source: @image-url("assets/images/icons/close.svg");
+                        accessible-name: @tr("BUTTON_CLOSE" => "Close");
+                        clicked => {
+                            if (root.title-activity-error != "") {
+                                root.title-activity-error = "";
+                            } else {
+                                root.episode-alert-action(false);
+                            }
+                        }
+                    }
+                }
+            }
+
             // Lower Content Area (Sidebar on left, main content page on right)
             HorizontalLayout {
                 spacing: 0;
@@ -1769,8 +1873,8 @@ export component MainWindow inherits Window {
                         item-selected(id, media-type, video-id) => {
                             board-item-selected(id, media-type, video-id);
                         }
-                        play-clicked(id) => {
-                            board-play-clicked(id);
+                        play-clicked(id, video-id) => {
+                            board-play-clicked(id, video-id);
                         }
                         remove-continue-watching(id) => { remove-continue-watching(id); }
                         see-all-continue-watching() => {
@@ -1849,7 +1953,7 @@ export component MainWindow inherits Window {
                         preview-is-watched: discover-preview-is-watched;
                         preview-has-trailer: discover-preview-has-trailer;
                         preview-trailer-selection-id: detail-trailer-selection-id;
-                        preview-poster: discover-preview-poster;
+                        preview-background: detail-background;
                         type-open: root.debug-preview-enabled && root.debug-preview-page == 1
                             && root.debug-preview-state == "type-dropdown";
                         catalog-open: root.debug-preview-enabled && root.debug-preview-page == 1
@@ -1917,7 +2021,7 @@ export component MainWindow inherits Window {
                         request-login => { root.auth-dialog-open = true; }
                         remove-item(id) => { library-remove-item(id); }
                         watched-changed(id, watched) => { library-watched-changed(id, watched); }
-                        play-item(id) => { library-play-item(id); }
+                        play-item(id, video-id) => { library-play-item(id, video-id); }
                         dismiss-item(id) => { library-dismiss-item(id); }
                         enable-hover-preview: root.hover-preview-enabled;
                         hover-preview-delay: root.hover-preview-delay-ms * 1ms;
@@ -2044,7 +2148,15 @@ export component MainWindow inherits Window {
                         external-player: settings-external-player;
                         audio-language: settings-audio-language;
                         preferred-polish-version: settings-preferred-polish-version;
+                        playback-startup-mode: settings-playback-startup-mode;
+                        playback-source-preference: settings-playback-source-preference;
+                        home-genres: settings-home-genres;
+                        home-series-genres: settings-home-series-genres;
                         change-polish-version(value) => { root.settings-change-polish-version(value); }
+                        change-playback-startup-mode(value) => { root.settings-change-playback-startup-mode(value); }
+                        change-playback-source-preference(value) => { root.settings-change-playback-source-preference(value); }
+                        toggle-home-genre(value) => { root.settings-toggle-home-genre(value); }
+                        toggle-home-series-genre(value) => { root.settings-toggle-home-series-genre(value); }
                         spatial-audio-mode: settings-spatial-audio-mode;
                         spatial-audio-status: settings-spatial-audio-status;
                         omniphony-audio-available: settings-omniphony-audio-available;
@@ -2062,6 +2174,7 @@ export component MainWindow inherits Window {
                         authenticated: root.username != "" && root.username != "Guest";
                         trakt-authenticated: settings-trakt-authenticated;
                         pause-on-minimize: settings-pause-on-minimize;
+                        playback-diagnostics: settings-playback-diagnostics;
                         quit-on-close: settings-quit-on-close;
                         export-loading: root.debug-preview-enabled && root.debug-preview-page == 4
                             ? root.debug-preview-state == "exporting"
@@ -2139,6 +2252,7 @@ export component MainWindow inherits Window {
                         change-torrent-profile(prof) => { settings-change-torrent-profile(prof); }
                         change-hardware-acceleration(val) => { settings-change-hardware-acceleration(val); }
                         change-thumbnail-previews(val) => { settings-change-thumbnail-previews(val); }
+                        change-playback-diagnostics(val) => { settings-change-playback-diagnostics(val); }
                         clear-search-history => { settings-clear-search-history(); }
                         shutdown-server => { shutdown-server(); }
 
@@ -2396,8 +2510,13 @@ export component MainWindow inherits Window {
             can-watch: root.detail-can-watch;
             stream-version-changed(value) => { root.details-stream-version-changed(value); }
             stream-quality-changed(value) => { root.details-stream-quality-changed(value); }
+            quality-range-changed(minimum, maximum) => { root.details-quality-range-changed(minimum, maximum); }
             stream-provider-changed => { root.details-stream-provider-changed(); }
             active-stream-quality <=> root.detail-active-stream-quality;
+            quality-range-active: root.detail-quality-range-active;
+            quality-range-minimum: root.detail-quality-range-minimum;
+            quality-range-maximum: root.detail-quality-range-maximum;
+            quality-range-levels: root.detail-quality-range-levels;
             active-stream-provider <=> root.detail-active-stream-provider;
             streams: root.debug-preview-enabled && root.debug-preview-page == 7
                 && (root.debug-preview-state == "movie-no-streams"
@@ -2422,13 +2541,17 @@ export component MainWindow inherits Window {
             anonymous-icon: root.anonymous-icon;
 
             is-in-library: detail-is-in-library;
-            notifications-enabled: detail-notifications-enabled;
+            activity-ready: root.title-activity-ready;
+            activity-error: root.title-activity-error;
+            following <=> root.detail-following;
+            reaction: root.detail-reaction;
             is-watched: detail-is-watched;
             has-trailer: detail-has-trailer;
             trailer-selection-id: detail-trailer-selection-id;
             toggle-library => { details-toggle-library(); }
             toggle-watched => { details-toggle-watched(); }
-            notifications-changed(enabled) => { details-notifications-changed(enabled); }
+            follow-requested(follow) => { root.title-follow-requested(follow); }
+            reaction-requested(reaction) => { root.title-reaction-requested(reaction); }
             play-trailer(selection-id) => { play-stream(selection-id); }
 
             is-series: root.debug-preview-enabled && root.debug-preview-page == 7
@@ -2445,11 +2568,11 @@ export component MainWindow inherits Window {
             episode-names: detail-episode-names;
             active-episode-idx <=> root.detail-active-episode-idx;
             episodes: detail-episodes;
-            in-stream-view: root.debug-preview-enabled && root.debug-preview-page == 7
-                ? (root.debug-preview-state == "series-streams"
+            in-stream-view <=> root.detail-in-stream-view;
+            preview-in-stream-view: root.debug-preview-enabled && root.debug-preview-page == 7
+                && (root.debug-preview-state == "series-streams"
                     || root.debug-preview-state == "series-stream-loading"
-                    || root.debug-preview-state == "series-no-streams")
-                : detail-in-stream-view;
+                    || root.debug-preview-state == "series-no-streams");
             episode-search-query: detail-episode-search-query;
             share-url: detail-share-url;
 
@@ -2484,11 +2607,13 @@ export component MainWindow inherits Window {
                 details-manual-episode-selected(season, episode);
             }
             open-addons => { root.tab-changed(3); }
-            share-copy(url) => { details-share-copy(url); }
+            share-copy(url) => { return root.details-share-copy(url); }
             share-social(platform, url) => { details-share-social(platform, url); }
             ranking-mode-changed(mode) => { details-ranking-mode-changed(mode); }
             show-filtered-changed(show) => { details-show-filtered-changed(show); }
             play-stream(selection-id) => { play-stream(selection-id); }
+            play-stream-without-limit(selection-id) => { root.play-stream-without-limit(selection-id); }
+            test-stream(selection-id, longer) => { root.test-stream(selection-id, longer); }
             play-best-stream => { play-best-stream(); }
             toggle-fullscreen => { root.player-toggle-fullscreen(); }
             close => {
@@ -2511,9 +2636,14 @@ export component MainWindow inherits Window {
             width: 100%;
             height: 100%;
             z: 1000;
+            brand-motion-enabled: root.brand-motion-enabled;
             
             item-title: player-title;
             stream-name: player-stream-name;
+            video-quality: player-video-quality;
+            show-playback-diagnostics: root.settings-playback-diagnostics;
+            torrent-decision: player-torrent-decision;
+            torrent-metrics: player-torrent-metrics;
             poster-image: player-poster-image;
             video-frame: player-video-frame;
             has-video-frame: root.debug-preview-enabled && root.debug-preview-page == 8
@@ -2526,6 +2656,11 @@ export component MainWindow inherits Window {
                 ? root.debug-preview-state == "buffering"
                 : player-buffering;
             buffering-percent: player-buffering-percent;
+            startup-download: player-startup-download;
+            searching-sources: player-searching-sources;
+            play-when-ready <=> root.player-play-when-ready;
+            startup-source-rows: player-startup-source-rows;
+            startup-source-scale: player-startup-source-scale;
             paused: root.debug-preview-enabled && root.debug-preview-page == 8
                 ? (root.debug-preview-state == "paused" || root.debug-preview-state == "player-error")
                 : player-paused;
@@ -2533,9 +2668,12 @@ export component MainWindow inherits Window {
             muted: player-muted;
             progress: player-progress;
             duration-seconds: player-duration-seconds;
+            startup-position-seconds: player-startup-position-seconds;
+            startup-duration-estimate: player-startup-duration-estimate;
             elapsed-time-str: player-elapsed-time-str;
             total-time-str: player-total-time-str;
             subtitles-tracks: player-subtitles-tracks;
+            manual-subdl-available: player-manual-subdl-available;
             subtitle-track-languages: player-subtitle-track-languages;
             subtitle-track-origins: player-subtitle-track-origins;
             subtitle-languages: player-subtitle-languages;
@@ -2560,6 +2698,8 @@ export component MainWindow inherits Window {
             active-video-id <=> root.player-active-video-id;
             active-episode-idx <=> root.player-active-episode-idx;
             has-next-episode: player-has-next-episode;
+            next-episode-preparation-finished <=> root.player-next-episode-preparation-finished;
+            season-preparation-enabled <=> root.player-season-preparation-enabled;
             next-episode-title: root.player-next-episode-title;
             series-name: root.player-series-name;
             next-series-name: root.player-next-series-name;
@@ -2653,12 +2793,19 @@ export component MainWindow inherits Window {
             
             toggle-pause => { player-toggle-pause(); }
             seek(val) => { player-seek(val); }
+            startup-seek(seconds) => { player-startup-seek(seconds); }
+            refresh-startup-source-stats => { player-refresh-startup-source-stats(); }
             seek-relative(seconds) => { player-seek-relative(seconds); }
             seek-hover(val) => { player-seek-hover(val); }
             seek-leave => { player-seek-leave(); }
-            change-volume(val) => { player-change-volume(val); }
+            change-volume(val) => {
+                root.player-volume = val;
+                root.player-change-volume(val);
+            }
             toggle-mute => { player-toggle-mute(); }
             change-subtitle(idx) => { player-change-subtitle(idx); }
+            retry-polish-subtitles => { player-retry-polish-subtitles(); }
+            use-manual-subdl => { player-use-manual-subdl(); }
             change-secondary-subtitle(idx) => { player-change-secondary-subtitle(idx); }
             change-audio(idx) => { player-change-audio(idx); }
             change-subtitle-delay(value) => { player-change-subtitle-delay(value); }
@@ -2684,6 +2831,7 @@ export component MainWindow inherits Window {
             end-prompt-delete => { player-end-prompt-delete(); }
             end-prompt-keep => { player-end-prompt-keep(); }
             choose-another-stream => { player-choose-another-stream(); }
+            reject-source(permanent) => { player-reject-source(permanent); }
             return-to-details => { player-return-to-details(); }
             switch-stream(selection-id) => { root.play-stream(selection-id); }
             skip-segment => { player-skip-segment(); }
@@ -2696,6 +2844,9 @@ export component MainWindow inherits Window {
             cast-device-selected(id) => { player-cast-device(id); }
             play-episode(idx, video-id) => { player-play-episode(idx, video-id); }
             play-next-episode => { player-next-episode(); }
+            prepare-next-episode => { player-prepare-next-episode(); }
+            season-preparation-changed(enabled) => { root.player-season-preparation-changed(enabled); }
+            skip-next-episode-preparation => { root.player-skip-next-episode-preparation(); }
             season-changed(season) => { player-season-changed(season); }
             season-step(direction) => { player-season-step(direction); }
             mark-season-watched(season) => { player-mark-season-watched(season); }
@@ -2731,47 +2882,6 @@ export component MainWindow inherits Window {
             close => {
                 root.hotkey-editor-open = false;
                 root.hotkey-conflict = "";
-            }
-        }
-
-        country-dialog := ModalDialog {
-            width: 100%;
-            height: 100%;
-            z: 5100;
-            unit: root.ui-unit;
-            open: root.country-confirmation-token != "";
-            title: "Nie znamy kraju produkcji";
-            dialog-width: 42 * root.ui-unit;
-            dialog-height: 25 * root.ui-unit;
-            close-requested => {
-                root.country-confirmation-answer(root.country-confirmation-token, false);
-            }
-            VerticalLayout {
-                spacing: root.ui-unit;
-                Text {
-                    text: root.country-confirmation-title;
-                    color: Theme.text-primary;
-                    font-size: 1.2 * root.ui-unit;
-                    font-weight: 600;
-                    wrap: word-wrap;
-                }
-                Text {
-                    text: "Nie udało się ustalić, skąd pochodzi ten film. Czy masz pewność, że nie jest to polska produkcja? Po potwierdzeniu uruchomimy wybrane źródło bez wymogu VPN.";
-                    color: Theme.text-secondary;
-                    font-size: root.ui-unit;
-                    wrap: word-wrap;
-                }
-                Rectangle { vertical-stretch: 1; }
-                PillButton {
-                    unit: root.ui-unit;
-                    label: "Film nie jest z Polski — odtwórz";
-                    clicked => { root.country-confirmation-answer(root.country-confirmation-token, true); }
-                }
-                PillButton {
-                    unit: root.ui-unit;
-                    label: "Anuluj";
-                    clicked => { root.country-confirmation-answer(root.country-confirmation-token, false); }
-                }
             }
         }
 
@@ -2919,7 +3029,7 @@ export component MainWindow inherits Window {
                         GuideRow { unit: root.ui-unit; label: @tr("SETTINGS_SHORTCUT_MENU_PLAYBACK_SPEED" => "Toggle Playback Speed Menu"); keys: "R"; }
                         GuideRow { unit: root.ui-unit; label: @tr("SETTINGS_SHORTCUT_MENU_STATISTICS" => "Toggle Statistics Menu"); keys: "D"; }
                         GuideRow { unit: root.ui-unit; label: @tr("SETTINGS_SHORTCUT_PLAY_NEXT" => "Play Next"); keys: "Shift + N"; }
-                        GuideRow { unit: root.ui-unit; label: @tr("SETTINGS_SHORTCUT_EXIT_BACK" => "Exit Fullscreen / Go Back"); keys: "Esc"; }
+                        GuideRow { unit: root.ui-unit; label: @tr("SETTINGS_SHORTCUT_EXIT_BACK" => "Close menu / Minimize window"); keys: "Esc"; }
                     }
                 }
             }
@@ -3166,6 +3276,13 @@ export component MainWindow inherits Window {
             }
         }
 
+    }
+
+    if (root.intro-active && !root.debug-preview-enabled && !root.effective-show-player) : PajdflixIntro {
+        width: 100%;
+        height: 100%;
+        z: 1001;
+        finished => { root.intro-active = false; }
     }
 
     if (root.debug-preview-enabled) : AppDebugMenu {

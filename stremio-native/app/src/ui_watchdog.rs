@@ -15,6 +15,10 @@ pub enum Phase {
     WindowShow = 1,
     ModelUpdate = 2,
     MpvRendering = 3,
+    SourceSwitch = 4,
+    PlayerModelDispatch = 5,
+    SourceListProjection = 6,
+    StreamingStats = 7,
 }
 
 fn phase_name(value: u8) -> &'static str {
@@ -22,6 +26,10 @@ fn phase_name(value: u8) -> &'static str {
         1 => "window_show",
         2 => "model_update",
         3 => "mpv_render_callback",
+        4 => "source_switch",
+        5 => "player_model_dispatch",
+        6 => "source_list_projection",
+        7 => "streaming_stats",
         _ => "event_loop_or_slint_rendering",
     }
 }
@@ -88,15 +96,16 @@ pub fn start() -> Watchdog {
     );
     let monitor = tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
-        let mut reported_tick = None;
+        let mut reported = None;
         loop {
             interval.tick().await;
             let tick = last_tick.load(Ordering::Relaxed);
             let delay = (epoch.elapsed().as_millis() as u64).saturating_sub(tick);
-            if delay >= 2000 && reported_tick != Some(tick) {
-                reported_tick = Some(tick);
+            let phase = PHASE.load(Ordering::Relaxed);
+            if delay >= 2000 && reported != Some((tick, phase)) {
+                reported = Some((tick, phase));
                 tracing::warn!(
-                    phase = phase_name(PHASE.load(Ordering::Relaxed)),
+                    phase = phase_name(phase),
                     elapsed_ms = delay,
                     "ui_event_loop_stalled"
                 );

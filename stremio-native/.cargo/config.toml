@@ -22,32 +22,23 @@ rustflags = ["-Zthreads=4"]
 rustflags = ["-Zthreads=4"]
 
 [profile.local]
-# Local boxes have more cores than the smallest CI runners; frontend parallelism
-# here is per rustc invocation, not cargo -j.
-rustflags = ["-Zthreads=8"]
+# The large GUI crate can run out of memory during monomorphization with
+# eight Rust frontend threads. Keep the Fast profile incremental.
+rustflags = ["-Zthreads=2"]
 
-[target.'cfg(all(target_arch = "x86_64", windows, target_env = "msvc"))']
+[target.x86_64-pc-windows-msvc]
+# Declare the linker as a Cargo setting rather than a late rustflag. The MSVC
+# linker is required here: LLD can keep imports for ICU functions even though
+# Skia supplies the same functions statically.
+linker = "link.exe"
 # Match the pinned MPV x86-64-v3 baseline. Rust and native libraries use the
 # dynamic MSVC runtime so rust-skia's published Windows binaries can be used.
 rustflags = [
     "-C",
     "target-cpu=x86-64-v3",
-    # rust-lld links this tree far faster than MSVC link.exe, but it enforces
-    # duplicate symbols strictly where link.exe does not. Skia bundles a static
-    # ICU (`skunicode_icu.lib`) while the `windows` crate emits a raw-dylib
-    # import library for the system `icuuc.dll`, and 20 ICU symbols are defined
-    # by both. link.exe accepts this by design (LNK4006, "second definition
-    # ignored"); lld rejects it. The duplicate cannot be removed at the source:
-    # Slint's renderer needs skia's `textlayout`, and `Win32_Globalization` is
-    # requested independently by `accesskit_windows` and `tao`.
-    "-C",
-    "linker=rust-lld",
-    # Restores link.exe's behaviour of taking the first definition. Verify after
-    # a toolchain or skia bump that `icuuc.dll` is still absent from the built
-    # executable's import table -- its absence is what proves Skia's static ICU
-    # won. If it ever appears, Skia's text shaping is calling the system ICU
-    # instead, which shows up as wrong grapheme/line breaking in non-Latin
-    # scripts rather than as a crash.
+    # Skia bundles static ICU, and windows also supplies raw-dylib imports.
+    # Accept duplicate definitions and verify the GUI import table after the
+    # build to ensure the bundled version was selected.
     "-C",
     "link-arg=/FORCE:MULTIPLE",
     "-C",

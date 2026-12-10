@@ -54,7 +54,13 @@ pub async fn ensure_safe_video_prefix(
     {
         return apply(info_hash, name, outcome);
     }
-    let prefix = read_prefix.await?;
+    let started = std::time::Instant::now();
+    tracing::info!(event = "playback_prefix_check", phase = "begin", info_hash, file_idx);
+    let prefix = read_prefix.await;
+    tracing::info!(event = "playback_prefix_check", phase = "end", info_hash, file_idx,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        bytes = prefix.as_ref().map_or(0, Vec::len), read_ok = prefix.is_ok());
+    let prefix = prefix?;
     let outcome = match dangerous_prefix_reason(&prefix) {
         Some(reason) => Outcome::Dangerous(reason.to_owned()),
         None => Outcome::Allowed,

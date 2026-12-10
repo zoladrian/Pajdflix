@@ -1,15 +1,83 @@
 use crate::backend::{
     BackendFileInfo, BackendMemoryDiagnostics, EngineStats, FileStreamTrait, Growler, PeerSearch,
-    PieceReadiness, StatsFile, StatsOptions, SwarmCap, TorrentBackend, TorrentHandle,
+    PieceReadiness, SelectPlaybackFile, StatsFile, StatsOptions, SwarmCap, TorrentBackend, TorrentHandle,
     TorrentSource,
 };
 use anyhow::{Context, Result};
 use librqbit::{ManagedTorrent, Session};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Weak, atomic::Ordering};
 use std::time::Duration;
 use tracing::{debug, warn};
+
+mod disk_storage;
+mod preview_storage;
+
+#[derive(Default)]
+pub struct SourcePreview {
+    pub metadata_ready: bool,
+    pub payload_ready: bool,
+    pub episode_rejected: bool,
+    pub metadata_ms: Option<u64>,
+    pub video_sample: Option<VideoSample>,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub struct VideoSample {
+    pub bytes: u64,
+    pub elapsed_ms: u64,
+}
+
+impl VideoSample {
+    pub fn bytes_per_second(self) -> u64 {
+        self.bytes * 1000 / self.elapsed_ms.max(1)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SourceProbeEvent {
+    MetadataReady { file_index: Option<usize>, filename: Option<String> },
+    RangesRequested { size: u64 },
+    RangeRead { tail: bool, bytes: usize },
+    VideoData { bytes: usize },
+}
+
+type ProbeObserver = Arc<dyn Fn(SourceProbeEvent) + Send + Sync>;
+
+const PREVIEW_READ_SIZE: usize = 16 * 1024;
+const METADATA_CACHE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CACHED_TORRENT_BYTES: usize = 1024 * 1024;
+const MAX_CACHED_PEERS: usize = 32;
+static PREVIEW_DOWNLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
+#[derive(Clone)]
+struct CachedTorrentMetadata {
+    torrent: bytes::Bytes,
+    peers: Vec<SocketAddr>,
+}
+
+struct PreviewTrace<'a> {
+    hash: &'a str,
+    file_idx: Option<usize>,
+    phase: &'static str,
+    peers_seen: Option<usize>,
+    cached_metadata: bool,
+    started: std::time::Instant,
+    enabled: bool,
+}
+
+impl Drop for PreviewTrace<'_> {
+    fn drop(&mut self) {
+        if self.enabled {
+            tracing::info!(event = "playback_source_probe", info_hash = self.hash,
+                file_idx = ?self.file_idx, phase = self.phase, peers_seen = ?self.peers_seen,
+                cached_metadata = self.cached_metadata,
+                elapsed_ms = self.started.elapsed().as_millis() as u64);
+        }
+    }
+}
 
 pub struct LibrqbitBackend {
     pub session: Arc<Session>,
@@ -17,6 +85,7 @@ pub struct LibrqbitBackend {
     download_dir: PathBuf,
     scanner: Arc<crate::file_scan::FileScanner>,
     lifecycle_locks: std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    metadata_cache: moka::sync::Cache<String, CachedTorrentMetadata>,
 }
 
 /// Applied before Session starts any workers. The Cargo feature alone is insufficient.
@@ -45,9 +114,18 @@ impl LibrqbitBackend {
         debug!(path = ?download_dir, "Storing downloads");
 
         let session = Session::new_with_opts(download_dir.clone(), download_only_session_options()).await?;
+        tracing::info!(
+            disable_upload = true,
+            enable_upnp = false,
+            listen_incoming = false,
+            disable_dht = true,
+            "librqbit download-only session started; uploading disabled"
+        );
         let weak = Arc::downgrade(&session);
         let scanner = Arc::new(crate::file_scan::FileScanner::default());
+        #[cfg(not(target_os = "android"))]
         let monitor_scanner = scanner.clone();
+        #[cfg(not(target_os = "android"))]
         let monitor_root = download_dir.clone();
         let completion_monitor = tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(250));
@@ -63,7 +141,9 @@ impl LibrqbitBackend {
                         warn!(%error, "Could not pause completed download-only torrent");
                     }
                 }
+                #[cfg(not(target_os = "android"))]
                 let finished = session.with_torrents(|iter| iter.filter(|(_, h)| h.stats().finished).map(|(_, h)| h.clone()).collect::<Vec<_>>());
+                #[cfg(not(target_os = "android"))]
                 for handle in finished {
                     if let Some(metadata) = handle.metadata.load_full() {
                         if let Ok(files) = metadata.info.iter_file_details() {
@@ -80,7 +160,149 @@ impl LibrqbitBackend {
                 }
             }
         });
-        Ok((Self { session, completion_monitor, download_dir, scanner, lifecycle_locks: Default::default() }, HashMap::new()))
+        let metadata_cache = moka::sync::Cache::builder()
+            .max_capacity(METADATA_CACHE_BYTES)
+            .time_to_live(Duration::from_secs(90))
+            .weigher(|_: &String, data: &CachedTorrentMetadata| {
+                (256 + data.torrent.len() + data.peers.len() * std::mem::size_of::<SocketAddr>()) as u32
+            })
+            .build();
+        Ok((Self {
+            session, completion_monitor, download_dir, scanner,
+            lifecycle_locks: Default::default(), metadata_cache,
+        }, HashMap::new()))
+    }
+
+    async fn open_torrent(
+        &self,
+        source: TorrentSource,
+        trackers: Vec<String>,
+        select: Option<&SelectPlaybackFile<'_>>,
+    ) -> Result<LibrqbitHandle> {
+        crate::torrent_admission::check(&source).await?;
+        let source_hash = crate::torrent_admission::source_hash(&source);
+        // Resolve metadata without creating payload files or starting the download.
+        let metadata_started = std::time::Instant::now();
+        tracing::info!(info_hash = source_hash.as_deref(), tracker_count = trackers.len(), "torrent metadata lookup started");
+        let preview = self.inspect_torrent_metadata(source, source_hash.as_deref(), &trackers).await;
+        tracing::info!(info_hash = source_hash.as_deref(), elapsed_ms = metadata_started.elapsed().as_millis() as u64,
+            success = preview.is_ok(), cached_metadata = preview.as_ref().is_ok_and(|(_, cached)| *cached),
+            "torrent metadata lookup finished");
+        let (preview, _) = preview.map_err(|error| anyhow::anyhow!("could not inspect torrent metadata: {error:#}"))?;
+        let preview = match preview {
+            librqbit::AddTorrentResponse::ListOnly(preview) => preview,
+            librqbit::AddTorrentResponse::AlreadyManaged(_, handle) => {
+                let handle = self.wrap(handle);
+                let names = handle.get_files().await.into_iter().map(|f| f.name).collect::<Vec<_>>();
+                crate::media_policy::select_source_files(&handle.download_dir, &handle.info_hash, &names)?;
+                if let Some(select) = select {
+                    let index = select(&handle.get_files().await)?;
+                    handle.select_playback_file(index).await?;
+                }
+                tracing::info!(
+                    info_hash = %handle.info_hash,
+                    upload_disabled = true,
+                    seeding_enabled = false,
+                    "torrent reused with seeding/upload disabled"
+                );
+                return Ok(handle);
+            }
+            _ => anyhow::bail!("metadata inspection unexpectedly started a download"),
+        };
+        let folder = preview.info_hash.as_string();
+        tracing::info!(info_hash = %folder, peers_seen = preview.seen_peers.len(), "torrent metadata resolved");
+        let root = self.download_dir.join(&folder);
+        let files = preview.info.iter_file_details()?.map(|file| {
+            Ok(BackendFileInfo {
+                name: file.filename.to_string().context("torrent filename is not valid UTF-8")?,
+                length: file.len,
+            })
+        }).collect::<Result<Vec<_>>>()?;
+        let names = files.iter().map(|file| file.name.clone()).collect::<Vec<_>>();
+        let mut selected = crate::media_policy::select_source_files(&root, &folder, &names)?;
+        if let Some(select) = select {
+            let index = select(&files)?;
+            anyhow::ensure!(selected.contains(&index), "requested torrent file is not supported");
+            selected = vec![index];
+        }
+        check_selected_space(&self.download_dir, &root, &files, selected.iter().copied())?;
+        let storage_factory = disk_storage::factory(self.download_dir.clone(), folder.clone());
+        let response = self
+            .session
+            .add_torrent(
+                librqbit::AddTorrent::from_bytes(preview.torrent_bytes),
+                Some(librqbit::AddTorrentOptions {
+                    // Reuse only the private, metadata-validated cache; rqbit verifies pieces.
+                    overwrite: true,
+                    sub_folder: Some(folder),
+                    only_files: Some(selected),
+                    storage_factory: Some(storage_factory),
+                    initial_peers: Some(preview.seen_peers),
+                    trackers: Some(trackers),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .context("Failed to add torrent to librqbit")?;
+
+        let (_id, handle) = match response {
+            librqbit::AddTorrentResponse::Added(id, handle)
+            | librqbit::AddTorrentResponse::AlreadyManaged(id, handle) => (id, handle),
+            _ => return Err(anyhow::anyhow!("Unexpected response from librqbit")),
+        };
+
+        let wrapped = self.wrap(handle);
+        tracing::info!(
+            info_hash = %wrapped.info_hash,
+            upload_disabled = true,
+            seeding_enabled = false,
+            "torrent started with seeding/upload disabled"
+        );
+        Ok(wrapped)
+    }
+
+    async fn inspect_torrent_metadata(
+        &self, source: TorrentSource, expected_hash: Option<&str>, trackers: &[String],
+    ) -> Result<(librqbit::AddTorrentResponse, bool)> {
+        let options = || librqbit::AddTorrentOptions {
+            list_only: true, trackers: Some(trackers.to_vec()), ..Default::default()
+        };
+        if let Some(hash) = expected_hash
+            && let Some(cached) = self.metadata_cache.get(hash)
+        {
+            if let Ok(mut response) = self.session
+                .add_torrent(librqbit::AddTorrent::from_bytes(cached.torrent), Some(options())).await
+            {
+                match &mut response {
+                    librqbit::AddTorrentResponse::ListOnly(preview) if preview.info_hash.as_string() == hash => {
+                        preview.seen_peers = cached.peers;
+                        return Ok((response, true));
+                    }
+                    librqbit::AddTorrentResponse::AlreadyManaged(_, handle) if handle.info_hash().as_string() == hash => {
+                        return Ok((response, true));
+                    }
+                    _ => {}
+                }
+            }
+            self.metadata_cache.invalidate(hash);
+        }
+
+        // librqbit expects trackers on the magnet itself when resolving an info hash.
+        let add_torrent = match source {
+            TorrentSource::Url(url) => librqbit::AddTorrent::Url(magnet_with_trackers(url, trackers).into()),
+            TorrentSource::Bytes(data) => librqbit::AddTorrent::from_bytes(data),
+        };
+        let response = self.session.add_torrent(add_torrent, Some(options())).await?;
+        if let (Some(hash), librqbit::AddTorrentResponse::ListOnly(preview)) = (expected_hash, &response)
+            && preview.info_hash.as_string() == hash
+            && preview.torrent_bytes.len() <= MAX_CACHED_TORRENT_BYTES
+        {
+            self.metadata_cache.insert(hash.to_owned(), CachedTorrentMetadata {
+                torrent: preview.torrent_bytes.clone(),
+                peers: preview.seen_peers.iter().copied().take(MAX_CACHED_PEERS).collect(),
+            });
+        }
+        Ok((response, false))
     }
 
     fn wrap(&self, handle: Arc<ManagedTorrent>) -> LibrqbitHandle {
@@ -99,6 +321,288 @@ impl LibrqbitBackend {
         self.completion_monitor.abort();
         self.session.stop().await;
     }
+
+    /// Check metadata first, then sample the exact file in a disposable download-only session.
+    pub async fn preview_source(
+        &self, candidate: &crate::source_preview::Candidate,
+    ) -> Result<SourcePreview> {
+        self.inspect_source(candidate, None, None, false, None, None).await
+    }
+
+    pub(crate) async fn preview_source_with_queued_read(
+        &self, candidate: &crate::source_preview::Candidate, reserve: Option<crate::source_preview::ReserveRead>,
+        metadata: Option<&crate::source_preview::MetadataProbe>,
+    ) -> Result<SourcePreview> {
+        self.inspect_source(candidate, None, None, true, reserve, metadata).await
+    }
+
+    pub(crate) async fn preview_backup_ranges(
+        &self, candidate: &crate::source_preview::Candidate, budget: Duration,
+    ) -> Result<SourcePreview> {
+        self.inspect_source(candidate, None, Some(budget), true, None, None).await
+    }
+
+    /// Diagnose the startup ranges using the same read path as background previews.
+    /// The caller can drop the future when its startup watchdog switches sources.
+    pub async fn measure_source(
+        &self, candidate: &crate::source_preview::Candidate, observer: ProbeObserver,
+        observation_limit: Option<Duration>,
+    ) -> Result<SourcePreview> {
+        self.inspect_source(candidate, Some(observer), observation_limit, false, None, None).await
+    }
+
+    async fn inspect_source(
+        &self, candidate: &crate::source_preview::Candidate, observer: Option<ProbeObserver>,
+        observation_limit: Option<Duration>, wait_for_preview_read: bool,
+        reserve: Option<crate::source_preview::ReserveRead>,
+        metadata_probe: Option<&crate::source_preview::MetadataProbe>,
+    ) -> Result<SourcePreview> {
+        let hash = candidate.hash.as_str();
+        let file_index = candidate.file_index;
+        let mut trace = PreviewTrace {
+            hash, file_idx: file_index, phase: "admission", peers_seen: None,
+            cached_metadata: false,
+            started: std::time::Instant::now(), enabled: wait_for_preview_read || observer.is_some(),
+        };
+        anyhow::ensure!(
+            hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Invalid torrent hash"
+        );
+        let magnet = format!("magnet:?xt=urn:btih:{hash}");
+        crate::torrent_admission::check_preview(&TorrentSource::Url(magnet.clone())).await?;
+        let trackers = crate::trackers::normalize_tracker_sources(candidate.trackers.clone());
+        let trackers: Vec<_> = if trackers.is_empty() {
+            crate::DEFAULT_TRACKERS.iter().map(|tracker| (*tracker).to_owned()).collect()
+        } else {
+            trackers.into_iter().take(32).collect()
+        };
+        let metadata_timeout = observation_limit.unwrap_or_else(|| {
+            if observer.is_some() { Duration::from_secs(45) } else { Duration::from_secs(6) }
+        });
+        let source = TorrentSource::Url(magnet);
+        let hash_key = hash.to_ascii_lowercase();
+        trace.phase = "waiting_metadata";
+        let metadata_started = std::time::Instant::now();
+        let lookup = self.inspect_torrent_metadata(source, Some(&hash_key), &trackers);
+        let response = if let Some(probe) = metadata_probe {
+            probe.in_flight.store(true, Ordering::Relaxed);
+            let result = tokio::time::timeout_at(probe.deadline, lookup).await;
+            probe.in_flight.store(false, Ordering::Relaxed);
+            result
+        } else {
+            tokio::time::timeout(metadata_timeout, lookup).await
+        };
+        trace.phase = match &response {
+            Err(_) => "metadata_timeout",
+            Ok(Err(_)) => "metadata_error",
+            Ok(Ok(_)) => "selecting_file",
+        };
+        let (response, cached_metadata) = response??;
+        let metadata_ms = Some(metadata_started.elapsed().as_millis() as u64);
+        trace.cached_metadata = cached_metadata;
+        let (names, metadata) = match response {
+            librqbit::AddTorrentResponse::ListOnly(preview) => {
+                trace.peers_seen = Some(preview.seen_peers.len());
+                let names = preview.info.iter_file_details()?
+                    .map(|file| file.filename.to_string().context("torrent filename is not valid UTF-8"))
+                    .collect::<Result<Vec<_>>>()?;
+                (names, Some((preview.torrent_bytes, preview.seen_peers)))
+            }
+            librqbit::AddTorrentResponse::AlreadyManaged(_, handle) => (
+                self.wrap(handle).get_files().await.into_iter().map(|file| file.name).collect(),
+                None,
+            ),
+            _ => anyhow::bail!("Unexpected torrent metadata response"),
+        };
+        let selected = crate::media_policy::select_source_files(&self.download_dir.join(hash), hash, &names)?;
+        let mut video_files = selected.into_iter().filter(|&index| !crate::content_sniff::is_subtitle_name(&names[index]));
+        let index = if let Some(episode) = candidate.expected_episode.as_deref() {
+            let candidates = video_files.map(|index| (index, names[index].as_str()));
+            let resolved = stream_ranking::torrent_selection::EpisodeTarget::from_video_id(episode)
+                .and_then(|mut target| {
+                    target.air_date = candidate.episode_air_date;
+                    target.absolute = candidate.absolute_episode;
+                    target.select_file_for_series(file_index, candidates, &candidate.expected_series_names).ok()
+                });
+            if resolved.is_none() {
+                if let Some(report) = observer.as_ref() {
+                    report(SourceProbeEvent::MetadataReady {
+                        file_index: None,
+                        filename: file_index.and_then(|index| names.get(index).cloned()),
+                    });
+                }
+                trace.phase = "episode_rejected";
+                return Ok(SourcePreview { metadata_ready: true, episode_rejected: true, metadata_ms, ..Default::default() });
+            }
+            resolved
+        } else if let Some(index) = file_index {
+            if !video_files.any(|allowed| allowed == index) {
+                return Ok(SourcePreview::default());
+            }
+            Some(index)
+        } else {
+            let Some(first) = video_files.next() else { return Ok(SourcePreview::default()); };
+            video_files.next().is_none().then_some(first)
+        };
+        if let Some(report) = observer.as_ref() {
+            report(SourceProbeEvent::MetadataReady {
+                file_index: index,
+                filename: index.and_then(|index| names.get(index).cloned()),
+            });
+        }
+        let video_sample = if let (Some(index), Some((torrent_bytes, peers))) = (index, metadata) {
+            trace.file_idx = Some(index);
+            if metadata_probe.is_some_and(|probe| probe.extended.load(Ordering::Relaxed)) {
+                tracing::info!(event = "preview_metadata_resolved_after_extension", info_hash = hash,
+                    file_idx = index, elapsed_ms = trace.started.elapsed().as_millis() as u64);
+            }
+            let reserve = reserve.filter(|_| candidate.expected_episode.is_some()
+                && stream_ranking::torrent_selection::episode_title_agrees(
+                    &names[index], &candidate.expected_series_names,
+                ) == Some(true));
+            probe_file_ranges(self.download_dir.clone(), torrent_bytes, peers, trackers, index,
+                observer, observation_limit, wait_for_preview_read, reserve, &mut trace).await
+        } else {
+            trace.phase = "metadata_only";
+            None
+        };
+        Ok(SourcePreview { metadata_ready: true, payload_ready: video_sample.is_some(),
+            episode_rejected: false, metadata_ms, video_sample })
+    }
+}
+
+async fn probe_file_ranges(
+    root: PathBuf,
+    torrent: bytes::Bytes,
+    peers: Vec<std::net::SocketAddr>,
+    trackers: Vec<String>,
+    index: usize,
+    observer: Option<ProbeObserver>,
+    observation_limit: Option<Duration>,
+    wait_for_preview_read: bool,
+    reserve: Option<crate::source_preview::ReserveRead>,
+    trace: &mut PreviewTrace<'_>,
+) -> Option<VideoSample> {
+    use tokio::io::AsyncSeekExt;
+    trace.phase = "waiting_read_slot";
+    let queued_at = tokio::time::Instant::now();
+    let slot = if observer.is_some() {
+        None
+    } else if wait_for_preview_read {
+        let slot = PREVIEW_DOWNLOADS.acquire().await.ok()?;
+        Some(slot)
+    } else {
+        let slot = PREVIEW_DOWNLOADS.try_acquire().ok()?;
+        Some(slot)
+    };
+    trace.phase = "reading_ranges";
+    let read_started = tokio::time::Instant::now();
+    let extra_budget = reserve.and_then(|reservation| reservation.claim(read_started));
+    let read_timeout = extra_budget.or(observation_limit).unwrap_or_else(|| {
+        if observer.is_some() {
+            Duration::from_secs(45)
+        } else if wait_for_preview_read {
+            Duration::from_millis(stream_ranking::startup::ADAPTIVE_PREVIEW_READ_MS)
+        } else {
+            Duration::from_secs(4)
+        }
+    });
+    let trace_hash = trace.enabled.then(|| trace.hash.to_owned());
+    if let Some(hash) = &trace_hash {
+        tracing::info!(event = "preview_read_started", info_hash = hash, file_idx = index,
+            queue_ms = read_started.duration_since(queued_at).as_millis() as u64,
+            read_budget_ms = read_timeout.as_millis() as u64, extended = extra_budget.is_some());
+    }
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    let (report, result) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _slot = slot;
+        let options = download_only_session_options();
+        let Ok(session) = Session::new_with_opts(root, options).await else { return };
+        let received = |tail, bytes| {
+            if let Some(hash) = &trace_hash {
+                tracing::info!(event = "preview_range_received", info_hash = hash, file_idx = index,
+                    tail, bytes, read_ms = read_started.elapsed().as_millis() as u64);
+            }
+        };
+        let outcome = tokio::select! {
+            _ = cancellation.cancelled() => (None, "cancelled"),
+            result = tokio::time::timeout_at(read_started + read_timeout, async {
+                let handle = session.add_torrent(librqbit::AddTorrent::from_bytes(torrent), Some(librqbit::AddTorrentOptions {
+                    only_files: Some(vec![index]),
+                    initial_peers: Some(peers),
+                    trackers: Some(trackers),
+                    storage_factory: Some(preview_storage::factory()),
+                    ratelimits: librqbit::limits::LimitsConfig {
+                        download_bps: std::num::NonZeroU32::new(1024 * 1024),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })).await?.into_handle().context("missing preview handle")?;
+                handle.wait_until_initialized().await?;
+                let mut head = handle.clone().stream(index)?;
+                let size = head.len();
+                let mut tail = handle.stream(index)?;
+                let count = size.min(PREVIEW_READ_SIZE as u64) as usize;
+                anyhow::ensure!(count > 0, "empty preview file");
+                tail.seek(std::io::SeekFrom::Start(size - count as u64)).await?;
+                if let Some(report) = observer.as_ref() {
+                    report(SourceProbeEvent::RangesRequested { size });
+                }
+                let mut start_bytes = vec![0; count];
+                let mut end_bytes = vec![0; count];
+                tokio::try_join!(async {
+                    read_probe_range(&mut head, &mut start_bytes, observer.as_ref(), false).await?;
+                    received(false, start_bytes.len());
+                    Ok::<_, std::io::Error>(())
+                }, async {
+                    read_probe_range(&mut tail, &mut end_bytes, observer.as_ref(), true).await?;
+                    received(true, end_bytes.len());
+                    Ok::<_, std::io::Error>(())
+                })?;
+                Ok::<_, anyhow::Error>(crate::content_sniff::dangerous_prefix_reason(&start_bytes)
+                    .is_none().then(|| VideoSample {
+                        bytes: size.min(2 * count as u64),
+                        elapsed_ms: read_started.elapsed().as_millis() as u64,
+                    }))
+            }) => match result {
+                Ok(Ok(Some(sample))) => (Some(sample), "payload_ready"),
+                Ok(Ok(None)) => (None, "unsafe_prefix"),
+                Ok(Err(_)) => (None, "range_read_error"),
+                Err(_) => (None, "range_timeout"),
+            },
+        };
+        let _ = report.send(outcome);
+        session.stop().await;
+    });
+    let (sample, phase) = result.await.unwrap_or((None, "read_session_error"));
+    trace.phase = phase;
+    sample
+}
+
+async fn read_probe_range(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    buffer: &mut [u8],
+    report: Option<&ProbeObserver>,
+    tail: bool,
+) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let Some(report) = report else {
+        reader.read_exact(buffer).await?;
+        return Ok(());
+    };
+    let mut offset = 0;
+    while offset < buffer.len() {
+        let bytes = reader.read(&mut buffer[offset..]).await?;
+        if bytes == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        offset += bytes;
+        report(SourceProbeEvent::VideoData { bytes });
+    }
+    report(SourceProbeEvent::RangeRead { tail, bytes: offset });
+    Ok(())
 }
 
 impl Drop for LibrqbitBackend {
@@ -106,6 +610,21 @@ impl Drop for LibrqbitBackend {
         self.completion_monitor.abort();
         self.session.cancellation_token().cancel();
     }
+}
+
+fn check_selected_space(
+    download_dir: &std::path::Path,
+    root: &std::path::Path,
+    files: &[BackendFileInfo],
+    selected: impl Iterator<Item = usize>,
+) -> Result<()> {
+    let mut growth = 0u64;
+    for index in selected {
+        let file = &files[index];
+        let existing = root.join(&file.name).metadata().map(|meta| meta.len()).unwrap_or(0);
+        growth = growth.saturating_add(file.length.saturating_sub(existing));
+    }
+    crate::cache_space::require(download_dir, growth)
 }
 
 pub struct LibrqbitHandle {
@@ -130,62 +649,16 @@ impl TorrentBackend for LibrqbitBackend {
         source: TorrentSource,
         trackers: Vec<String>,
     ) -> Result<Self::Handle> {
-        crate::torrent_admission::check(&source).await?;
-        // librqbit reads trackers from a magnet link and ignores AddTorrentOptions::trackers
-        // for that input. A bare info-hash magnet then has no DHT and no tracker, so metadata
-        // inspection fails immediately and playback never starts.
-        let add_torrent = match source {
-            TorrentSource::Url(url) => {
-                librqbit::AddTorrent::Url(magnet_with_trackers(url, &trackers).into())
-            }
-            TorrentSource::Bytes(bytes) => {
-                librqbit::AddTorrent::from_bytes(bytes::Bytes::from(bytes))
-            }
-        };
-        // Resolve metadata without creating payload files or starting the download.
-        let preview = self.session.add_torrent(add_torrent, Some(librqbit::AddTorrentOptions {
-            list_only: true, trackers: Some(trackers.clone()), ..Default::default()
-        })).await.map_err(|error| anyhow::anyhow!("could not inspect torrent metadata: {error:#}"))?;
-        let preview = match preview {
-            librqbit::AddTorrentResponse::ListOnly(preview) => preview,
-            librqbit::AddTorrentResponse::AlreadyManaged(_, handle) => {
-                let handle = self.wrap(handle);
-                let names = handle.get_files().await.into_iter().map(|f| f.name).collect::<Vec<_>>();
-                crate::media_policy::select_source_files(&handle.download_dir, &handle.info_hash, &names)?;
-                return Ok(handle);
-            }
-            _ => anyhow::bail!("metadata inspection unexpectedly started a download"),
-        };
-        let folder = preview.info_hash.as_string();
-        let root = self.download_dir.join(&folder);
-        let names = preview.info.iter_file_details()?.map(|file| {
-            file.filename.to_string().context("torrent filename is not valid UTF-8")
-        }).collect::<Result<Vec<_>>>()?;
-        let selected = crate::media_policy::select_source_files(&root, &folder, &names)?;
-        let response = self
-            .session
-            .add_torrent(
-                librqbit::AddTorrent::from_bytes(preview.torrent_bytes),
-                Some(librqbit::AddTorrentOptions {
-                    // Reuse only the private, metadata-validated cache; rqbit verifies pieces.
-                    overwrite: true,
-                    sub_folder: Some(folder),
-                    only_files: Some(selected),
-                    initial_peers: Some(preview.seen_peers),
-                    trackers: Some(trackers),
-                    ..Default::default()
-                }),
-            )
-            .await
-            .context("Failed to add torrent to librqbit")?;
+        self.open_torrent(source, trackers, None).await
+    }
 
-        let (_id, handle) = match response {
-            librqbit::AddTorrentResponse::Added(id, handle)
-            | librqbit::AddTorrentResponse::AlreadyManaged(id, handle) => (id, handle),
-            _ => return Err(anyhow::anyhow!("Unexpected response from librqbit")),
-        };
-
-        Ok(self.wrap(handle))
+    async fn add_torrent_for_playback(
+        &self,
+        source: TorrentSource,
+        trackers: Vec<String>,
+        select: &SelectPlaybackFile<'_>,
+    ) -> Result<Self::Handle> {
+        self.open_torrent(source, trackers, Some(select)).await
     }
 
     async fn get_torrent(&self, info_hash: &str) -> Option<Self::Handle> {
@@ -264,7 +737,9 @@ impl TorrentHandle for LibrqbitHandle {
             (0.0, 0.0)
         };
 
-        let (downloaded, uploaded) = (stats.progress_bytes, stats.uploaded_bytes);
+        let initialization_checked_bytes = matches!(stats.state, librqbit::TorrentStatsState::Initializing)
+            .then_some(stats.progress_bytes);
+        let downloaded = if initialization_checked_bytes.is_some() { 0 } else { stats.progress_bytes };
 
         let peers = stats
             .live
@@ -324,9 +799,10 @@ impl TorrentHandle for LibrqbitHandle {
             download_speed,
             upload_speed,
             downloaded,
-            uploaded,
+            initialization_checked_bytes,
+            uploaded: stats.uploaded_bytes,
             peers,
-            unchoked: peers,
+            unchoked: 0, // librqbit does not expose this count; keep the wire field numeric.
             queued: 0,
             unique: peers,
             connection_tries: 0,
@@ -339,9 +815,9 @@ impl TorrentHandle for LibrqbitHandle {
                 0.0
             },
             swarm_connections: peers,
-            swarm_paused: stats.live.is_none(),
+            swarm_paused: matches!(stats.state, librqbit::TorrentStatsState::Paused),
             swarm_size: peers,
-            is_finished: total_size > 0 && downloaded >= total_size,
+            is_finished: stats.finished,
             has_metadata: total_size > 0,
         }
     }
@@ -364,28 +840,31 @@ impl TorrentHandle for LibrqbitHandle {
         let file = files.get(file_idx).context("torrent file index is out of range")?;
         crate::media_policy::validate_source_path(&self.download_dir, &self.info_hash, &file.name)?;
         if !crate::backend::playback_assist_enabled() {
-            // Default path: sniff on a throwaway stream, then open playback.
-            crate::content_sniff::ensure_safe_video_prefix(
-                &self.info_hash,
-                file_idx,
-                &file.name,
-                self.read_video_prefix(file_idx, &file.name, file.length),
-            )
-            .await?;
+            let playback = if self.is_file_complete(file_idx).await {
+                crate::content_sniff::ensure_safe_video_prefix(
+                    &self.info_hash, file_idx, &file.name,
+                    self.read_video_prefix(file_idx, &file.name, file.length),
+                ).await?;
+                None
+            } else {
+                let mut stream = self.handle.clone().stream(file_idx)
+                    .context("Failed to stream from librqbit")?;
+                validate_playback_reader(&mut stream, &self.info_hash, file_idx, &file.name,
+                    file.length, start_offset).await?;
+                Some(stream)
+            };
             if self.is_file_complete(file_idx).await {
-                if let Some(path) = self.get_file_path(file_idx).await {
-                    let mut file = tokio::fs::File::open(path).await?;
-                    file.seek(std::io::SeekFrom::Start(start_offset)).await?;
-                    return Ok(Box::new(file));
-                }
-                anyhow::bail!("Completed media is blocked or unavailable: check Microsoft Defender scan results");
+                return self.open_completed_reader(&file.name, file.length, start_offset).await;
             }
-            let mut stream = self
-                .handle
-                .clone()
-                .stream(file_idx)
-                .context("Failed to stream from librqbit")?;
-            stream.seek(std::io::SeekFrom::Start(start_offset)).await?;
+            let stream = match playback {
+                Some(stream) => stream,
+                None => {
+                    let mut stream = self.handle.clone().stream(file_idx)
+                        .context("Failed to stream from librqbit")?;
+                    stream.seek(std::io::SeekFrom::Start(start_offset)).await?;
+                    stream
+                }
+            };
             return Ok(Box::new(stream));
         }
 
@@ -397,12 +876,7 @@ impl TorrentHandle for LibrqbitHandle {
                 self.read_video_prefix(file_idx, &file.name, file.length),
             )
             .await?;
-            if let Some(path) = self.get_file_path(file_idx).await {
-                let mut file = tokio::fs::File::open(path).await?;
-                file.seek(std::io::SeekFrom::Start(start_offset)).await?;
-                return Ok(Box::new(file));
-            }
-            anyhow::bail!("Completed media is blocked or unavailable: check Microsoft Defender scan results");
+            return self.open_completed_reader(&file.name, file.length, start_offset).await;
         }
 
         let mut playback = self
@@ -410,20 +884,8 @@ impl TorrentHandle for LibrqbitHandle {
             .clone()
             .stream(file_idx)
             .context("Failed to stream from librqbit")?;
-        crate::content_sniff::ensure_safe_video_prefix(
-            &self.info_hash,
-            file_idx,
-            &file.name,
-            async {
-                playback.seek(std::io::SeekFrom::Start(0)).await?;
-                read_prefix_from_reader(&mut playback, file.length).await
-            },
-        )
-        .await?;
-        playback
-            .seek(std::io::SeekFrom::Start(start_offset))
-            .await?;
-
+        // Register the tail stream before waiting for head pieces. The video
+        // response still waits for the required content check below.
         let metadata_pin = match metadata_pin_offset(true, intent, start_offset, file.length) {
             Some(offset) => match self.handle.clone().stream(file_idx) {
                 Ok(mut pin) => match pin.seek(std::io::SeekFrom::Start(offset)).await {
@@ -448,6 +910,8 @@ impl TorrentHandle for LibrqbitHandle {
             },
             None => None,
         };
+
+        validate_playback_reader(&mut playback, &self.info_hash, file_idx, &file.name, file.length, start_offset).await?;
 
         Ok(Box::new(AssistedPlaybackStream {
             playback,
@@ -474,9 +938,7 @@ impl TorrentHandle for LibrqbitHandle {
         if !self.is_file_complete(file_idx).await { return None; }
         let files = self.get_files().await;
         let file = files.get(file_idx)?;
-        crate::media_policy::validate_source_path(&self.download_dir, &self.info_hash, &file.name).ok()?;
-        let path = self.download_dir.join(&file.name);
-        self.scanner.ensure_clean(&path).await.ok()?;
+        let path = self.checked_completed_path(&file.name, file.length).await.ok()?;
         Some(path.to_string_lossy().into_owned())
     }
 
@@ -486,7 +948,27 @@ impl TorrentHandle for LibrqbitHandle {
         files.get(file_idx).is_some_and(|f| stats.file_progress.get(file_idx).copied().unwrap_or(0) >= f.length)
     }
 
-    async fn prepare_file_for_streaming(&self, _file_idx: usize) -> Result<()> {
+    async fn select_playback_file(&self, index: usize) -> Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        let Some(selected) = self.handle.only_files() else { return Ok(()); };
+        if selected.contains(&index) {
+            return Ok(());
+        }
+
+        let files = self.get_files().await;
+        let names = files.iter().map(|file| file.name.clone()).collect::<Vec<_>>();
+        let allowed = crate::media_policy::select_source_files(&self.download_dir, &self.info_hash, &names)?;
+        anyhow::ensure!(allowed.contains(&index), "requested torrent file is not supported");
+        let root = self.download_dir.parent().context("missing torrent cache root")?;
+        check_selected_space(root, &self.download_dir, &files, std::iter::once(index))?;
+        let session = self.session.upgrade().context("session stopped")?;
+        self.handle.wait_until_initialized().await?;
+        let selected = selected.into_iter().chain(std::iter::once(index)).collect();
+        session.update_only_files(&self.handle, &selected).await
+    }
+
+    async fn prepare_file_for_streaming(&self, file_idx: usize) -> Result<()> {
+        self.select_playback_file(file_idx).await?;
         self.resume_torrent().await
     }
 
@@ -551,8 +1033,8 @@ impl<S: tokio::io::AsyncSeek + Unpin> tokio::io::AsyncSeek for AssistedPlaybackS
     }
 }
 
-/// When assist is on, keep a second librqbit stream at the container index
-/// (MKV Cues / MP4 moov). Off, probes, and full-file downloads stay sequential.
+/// Keep a second reader close to EOF. The broader classification of metadata
+/// requests can begin well outside librqbit's 32 MiB lookahead.
 pub(crate) fn metadata_pin_offset(
     assist_enabled: bool,
     intent: crate::backend::priorities::PlaybackIntent,
@@ -564,16 +1046,34 @@ pub(crate) fn metadata_pin_offset(
         return None;
     }
     match intent {
-        InternalProbe | Background | DownloadFull => return None,
+        InternalProbe | Background | DownloadFull | ContainerMetadata => return None,
         DirectInitial | DirectSeek | DirectSequential | HlsInitial | HlsSeek | HlsSequential
-        | DownloadRange | ContainerMetadata => {}
+        | DownloadRange => {}
     }
-    let pin_at = crate::backend::priorities::container_metadata_start(file_len);
-    if pin_at == 0 || start_offset >= pin_at {
+    const TAIL_PREFETCH_BYTES: u64 = 256 * 1024;
+    let pin_at = file_len.saturating_sub(TAIL_PREFETCH_BYTES.min(file_len / 20));
+    if pin_at == file_len || start_offset >= pin_at {
         None
     } else {
         Some(pin_at)
     }
+}
+
+async fn validate_playback_reader(
+    reader: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin),
+    hash: &str,
+    file_idx: usize,
+    name: &str,
+    length: u64,
+    offset: u64,
+) -> Result<()> {
+    use tokio::io::AsyncSeekExt;
+    crate::content_sniff::ensure_safe_video_prefix(hash, file_idx, name, async {
+        reader.seek(std::io::SeekFrom::Start(0)).await?;
+        read_prefix_from_reader(reader, length).await
+    }).await?;
+    reader.seek(std::io::SeekFrom::Start(offset)).await?;
+    Ok(())
 }
 
 async fn read_prefix_from_reader<R: tokio::io::AsyncRead + Unpin>(
@@ -619,6 +1119,27 @@ fn magnet_with_trackers(url: String, trackers: &[String]) -> String {
 }
 
 impl LibrqbitHandle {
+    async fn checked_completed_path(&self, name: &str, length: u64) -> Result<PathBuf> {
+        crate::media_policy::validate_source_path(&self.download_dir, &self.info_hash, name)?;
+        let path = self.download_dir.join(name);
+        #[cfg(target_os = "android")]
+        crate::file_scan::validate_completed_media(&path, length)?;
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = length;
+            self.scanner.ensure_clean(&path).await?;
+        }
+        Ok(path)
+    }
+
+    async fn open_completed_reader(&self, name: &str, length: u64, offset: u64) -> Result<Box<dyn FileStreamTrait>> {
+        use tokio::io::AsyncSeekExt;
+        let path = self.checked_completed_path(name, length).await?;
+        let mut file = tokio::fs::File::open(path).await?;
+        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        Ok(Box::new(file))
+    }
+
     async fn read_video_prefix(&self, file_idx: usize, name: &str, length: u64) -> Result<Vec<u8>> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let want = usize::try_from(length.min(256)).unwrap_or(256);
@@ -674,8 +1195,124 @@ impl Clone for LibrqbitHandle {
 
 #[cfg(test)]
 mod tests {
+    use super::{BackendFileInfo, LibrqbitBackend, Result, TorrentBackend, TorrentHandle,
+        TorrentSource, check_selected_space};
     use super::{magnet_with_trackers, metadata_pin_offset};
     use crate::backend::priorities::PlaybackIntent;
+
+    #[tokio::test]
+    async fn inspected_metadata_can_open_the_same_magnet_without_another_peer_lookup() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (backend, _) = LibrqbitBackend::new(directory.path().to_owned()).await?;
+        let mut bytes = b"d4:infod6:lengthi16384e4:name15:Show.S01E05.mkv12:piece lengthi16384e6:pieces20:".to_vec();
+        bytes.extend([0; 20]);
+        bytes.extend(b"ee");
+        let torrent = || TorrentSource::Bytes(bytes.clone());
+        let (original, reused) = backend.inspect_torrent_metadata(torrent(), None, &[]).await?;
+        let librqbit::AddTorrentResponse::ListOnly(original) = original else {
+            anyhow::bail!("expected a metadata-only response");
+        };
+        assert!(!reused);
+        let hash = original.info_hash.as_string();
+        let magnet = || TorrentSource::Url(format!("magnet:?xt=urn:btih:{hash}"));
+        assert!(backend.inspect_torrent_metadata(magnet(), Some(&hash), &[]).await.is_err());
+
+        let (_, reused) = backend.inspect_torrent_metadata(torrent(), Some(&hash), &[]).await?;
+        assert!(!reused);
+        let mut cached = backend.metadata_cache.get(&hash)
+            .ok_or_else(|| anyhow::anyhow!("metadata was not cached"))?;
+        cached.peers = vec!["127.0.0.1:49152".parse()?];
+        backend.metadata_cache.insert(hash.clone(), cached.clone());
+        let (replacement, reused) = backend.inspect_torrent_metadata(magnet(), Some(&hash), &[]).await?;
+        let librqbit::AddTorrentResponse::ListOnly(replacement) = replacement else {
+            anyhow::bail!("expected a metadata-only response for the cached magnet");
+        };
+        assert!(reused);
+        assert_eq!(replacement.info_hash, original.info_hash);
+        assert_eq!(replacement.seen_peers, cached.peers);
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
+        let playback = backend.add_torrent_for_playback(magnet(), vec![], &|files| {
+            assert_eq!(files[0].name, "Show.S01E05.mkv");
+            Ok(0)
+        }).await?;
+        assert_eq!(playback.info_hash, hash);
+        backend.stop().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn validation_reuses_the_reader_at_the_requested_offset_and_rejects_unsafe_media() {
+        use super::validate_playback_reader;
+        use tokio::io::AsyncReadExt;
+        let mut bytes = vec![0; 512];
+        bytes[..4].copy_from_slice(b"\x1a\x45\xdf\xa3");
+        bytes[384] = 42;
+        let mut reader = std::io::Cursor::new(bytes);
+        validate_playback_reader(&mut reader, "startup-reader-safe", 0, "test.mkv", 512, 384).await.unwrap();
+        assert_eq!(reader.position(), 384);
+        assert_eq!(reader.read_u8().await.unwrap(), 42);
+
+        let mut dangerous = std::io::Cursor::new(b"MZ\x90\x00".to_vec());
+        assert!(validate_playback_reader(&mut dangerous, "startup-reader-unsafe", 0, "test.mkv", 4, 3).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn incomplete_probe_reports_data_already_read() {
+        use super::{ProbeObserver, SourceProbeEvent, read_probe_range};
+        use std::sync::{Arc, Mutex};
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let capture = events.clone();
+        let observer: ProbeObserver = Arc::new(move |event| capture.lock().unwrap().push(event));
+        let result = read_probe_range(&mut &b"abc"[..], &mut [0; 8], Some(&observer), false).await;
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(matches!(events.lock().unwrap().as_slice(), [SourceProbeEvent::VideoData { bytes: 3 }]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn season_pack_allocates_only_the_verified_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (backend, _) = LibrqbitBackend::new(directory.path().to_owned()).await?;
+        let mut metadata = b"d4:infod5:filesld6:lengthi16384e4:pathl15:Show.S01E05.mkveed6:lengthi16384e4:pathl15:Show.S01E06.mkveee4:name4:Show12:piece lengthi16384e6:pieces40:".to_vec();
+        metadata.extend([0; 40]);
+        metadata.extend(b"ee");
+        let source = TorrentSource::Bytes(metadata);
+
+        assert!(backend.add_torrent_for_playback(source.clone(), vec![], &|_| {
+            anyhow::bail!("episode rejected")
+        }).await.is_err());
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
+
+        let handle = backend.add_torrent_for_playback(source, vec![], &|files| {
+            assert_eq!(files[0].name, "Show.S01E05.mkv");
+            assert_eq!(files[1].name, "Show.S01E06.mkv");
+            Ok(1)
+        }).await?;
+        handle.handle.wait_until_initialized().await?;
+        assert_eq!(handle.handle.only_files(), Some(vec![1]));
+        assert_eq!(handle.download_dir.join("Show.S01E05.mkv").metadata()?.len(), 0);
+        assert_eq!(handle.download_dir.join("Show.S01E06.mkv").metadata()?.len(), 16384);
+
+        handle.select_playback_file(0).await?;
+        let mut selected = handle.handle.only_files().unwrap();
+        selected.sort_unstable();
+        assert_eq!(selected, vec![0, 1]);
+        backend.stop().await;
+        Ok(())
+    }
+
+    #[test]
+    fn cache_admission_reports_the_chosen_file_shortage_before_allocation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let files = [BackendFileInfo { name: "Show.S01E06.mkv".into(), length: u64::MAX }];
+        let failure = check_selected_space(directory.path(), directory.path(), &files, 0..1)
+            .expect_err("a file larger than the disk was accepted");
+        let shortage = failure.downcast_ref::<crate::cache_space::Shortage>().unwrap();
+        assert_eq!(shortage.required_bytes, u64::MAX);
+        assert!(shortage.available_bytes < shortage.required_bytes);
+        assert_eq!(std::fs::read_dir(directory.path())?.count(), 0);
+        Ok(())
+    }
 
     #[test]
     fn magnet_keeps_supplied_trackers() {
@@ -710,9 +1347,9 @@ mod tests {
     }
 
     #[test]
-    fn metadata_pin_targets_cues_window_for_playback() {
+    fn metadata_pin_targets_eof_within_librqbit_lookahead() {
         let file_len = 2 * 1024 * 1024 * 1024;
-        let expected = crate::backend::priorities::container_metadata_start(file_len);
+        let expected = file_len - 256 * 1024;
         assert_eq!(
             metadata_pin_offset(true, PlaybackIntent::DirectInitial, 0, file_len),
             Some(expected)
@@ -728,6 +1365,14 @@ mod tests {
         assert_eq!(
             metadata_pin_offset(true, PlaybackIntent::DirectSeek, expected, file_len),
             None
+        );
+        assert_eq!(
+            metadata_pin_offset(true, PlaybackIntent::ContainerMetadata, file_len - 12_324, file_len),
+            None
+        );
+        assert_eq!(
+            metadata_pin_offset(true, PlaybackIntent::DirectInitial, 0, 1024),
+            Some(973)
         );
     }
 }

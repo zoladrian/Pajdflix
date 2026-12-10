@@ -982,32 +982,28 @@ pub async fn get_engine_stats(
 ) -> Response {
     let info_hash = info_hash.to_lowercase();
 
-    // Try to get existing engine, or auto-create from info hash
+    // Stats must not spawn new magnets. Auto-create here left 6–7 torrents alive
+    // during failover and starved the one that was actually playing.
     let engine = if let Some(e) = state.download_engine.get_engine(&info_hash).await {
         e
     } else if let Some(e) = state.engine.get_engine(&info_hash).await {
         e
     } else {
-        tracing::info!("Auto-creating engine for stats request: {}", info_hash);
-        let magnet = format!("magnet:?xt=urn:btih:{}", info_hash);
-        let source = enginefs::backend::TorrentSource::Url(magnet);
-        let trackers = crate::routes::stream::parse_trackers(query_str.as_deref());
-        match state
-            .download_engine
-            .add_torrent(source, Some(trackers))
-            .await
-        {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::error!("Failed to create engine: {}", e);
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to create engine: {}", e),
-                )
-                    .into_response();
-            }
-        }
+        tracing::debug!(
+            info_hash = %info_hash,
+            "stats request for unknown torrent; waiting for playback to create the engine"
+        );
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            format!("Torrent {info_hash} is not loaded yet"),
+        )
+            .into_response();
     };
+
+    state
+        .stream_engine()
+        .keep_alive_for_stats(&info_hash)
+        .await;
 
     let stats = engine.get_statistics().await;
     Json(stats_with_traffic(&stats)).into_response()
@@ -1020,31 +1016,21 @@ pub async fn get_file_stats(
 ) -> Response {
     let info_hash = info_hash.to_lowercase();
 
-    // Try to get existing engine, or auto-create from info hash
+    // Same policy as /stats: never auto-create magnets from file-stats probes.
     let engine = if let Some(e) = state.download_engine.get_engine(&info_hash).await {
         e
     } else if let Some(e) = state.engine.get_engine(&info_hash).await {
         e
     } else {
-        tracing::info!("Auto-creating engine for file stats request: {}", info_hash);
-        let magnet = format!("magnet:?xt=urn:btih:{}", info_hash);
-        let source = enginefs::backend::TorrentSource::Url(magnet);
-        let trackers = crate::routes::stream::parse_trackers(query_str.as_deref());
-        match state
-            .download_engine
-            .add_torrent(source, Some(trackers))
-            .await
-        {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::error!("Failed to create engine: {}", e);
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to create engine: {}", e),
-                )
-                    .into_response();
-            }
-        }
+        tracing::debug!(
+            info_hash = %info_hash,
+            "file stats request for unknown torrent; waiting for playback to create the engine"
+        );
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            format!("Torrent {info_hash} is not loaded yet"),
+        )
+            .into_response();
     };
 
     let files = engine.handle.get_files().await;
@@ -1064,6 +1050,10 @@ pub async fn get_file_stats(
             return (axum::http::StatusCode::NOT_FOUND, err).into_response();
         }
     };
+    state
+        .stream_engine()
+        .keep_alive_for_stats(&info_hash)
+        .await;
     state
         .stream_engine()
         .refresh_existing_hls_playback(&info_hash, idx, "stats-json")

@@ -40,6 +40,8 @@ pub enum TorrentSource {
     Bytes(Vec<u8>),
 }
 
+pub type SelectPlaybackFile<'a> = dyn Fn(&[BackendFileInfo]) -> Result<usize> + Send + Sync + 'a;
+
 #[async_trait::async_trait]
 pub trait TorrentBackend: Send + Sync {
     type Handle: TorrentHandle;
@@ -49,6 +51,17 @@ pub trait TorrentBackend: Send + Sync {
         source: TorrentSource,
         trackers: Vec<String>,
     ) -> Result<Self::Handle>;
+
+    async fn add_torrent_for_playback(
+        &self,
+        source: TorrentSource,
+        trackers: Vec<String>,
+        select: &SelectPlaybackFile<'_>,
+    ) -> Result<Self::Handle> {
+        let handle = self.add_torrent(source, trackers).await?;
+        select(&handle.get_files().await)?;
+        Ok(handle)
+    }
 
     async fn get_torrent(&self, info_hash: &str) -> Option<Self::Handle>;
     async fn remove_torrent(&self, info_hash: &str) -> Result<()>;
@@ -63,6 +76,10 @@ pub trait TorrentBackend: Send + Sync {
 pub trait TorrentHandle: Send + Sync + Clone {
     fn info_hash(&self) -> String;
     fn name(&self) -> Option<String>;
+
+    async fn select_playback_file(&self, _index: usize) -> Result<()> {
+        Ok(())
+    }
 
     async fn stats(&self) -> EngineStats;
     async fn add_trackers(&self, trackers: Vec<String>) -> Result<()>;
@@ -476,6 +493,9 @@ pub struct EngineStats {
     pub download_speed: f64,
     pub upload_speed: f64,
     pub downloaded: u64,
+    /// Bytes examined by the disk scan, separate from download progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initialization_checked_bytes: Option<u64>,
     pub uploaded: u64,
     pub unchoked: u64,
     pub peers: u64,
