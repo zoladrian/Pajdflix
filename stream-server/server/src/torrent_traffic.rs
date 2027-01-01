@@ -36,7 +36,7 @@ impl Default for TorrentTrafficReport {
         Self {
             upload_disabled: true,
             incoming_listen: false,
-            dht_disabled: true,
+            dht_disabled: !enginefs::backend::dht_enabled(),
             seeding_policy_enabled: false,
             piece_payload_uploaded_bytes: 0,
             session_piece_payload_uploaded_bytes: 0,
@@ -139,7 +139,7 @@ fn apply_sample(
     TorrentTrafficReport {
         upload_disabled: true,
         incoming_listen: false,
-        dht_disabled: true,
+        dht_disabled: !enginefs::backend::dht_enabled(),
         seeding_policy_enabled,
         piece_payload_uploaded_bytes: inner.lifetime_uploaded,
         session_piece_payload_uploaded_bytes: session_uploaded,

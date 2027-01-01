@@ -1698,12 +1698,33 @@ impl BackendEngineFS<LibrqbitBackend> {
         config: crate::backend::BackendConfig,
         storage: Option<Arc<dyn TrackerStorage>>,
     ) -> Result<Self> {
+        Self::create(root_dir, config, storage, false).await
+    }
+
+    /// The application's playback engine. Unlike the other constructors (also
+    /// used by tests) it follows `bt_enable_dht`, read once at start.
+    pub async fn new_playback(root: std::path::PathBuf, config: crate::backend::BackendConfig,
+        storage: Option<Arc<dyn TrackerStorage>>) -> Result<Self> {
+        let dht = config.privacy.bt_enable_dht;
+        Self::create(root, config, storage, dht).await
+    }
+
+    async fn create(
+        root_dir: std::path::PathBuf,
+        config: crate::backend::BackendConfig,
+        storage: Option<Arc<dyn TrackerStorage>>,
+        dht: bool,
+    ) -> Result<Self> {
         anyhow::ensure!(config.privacy.bt_proxy_type == crate::backend::TorrentProxyType::None,
             "This download-only backend does not support the legacy proxy settings; refusing an unprotected fallback");
         anyhow::ensure!(config.privacy.bt_outgoing_interfaces.is_empty(),
             "Legacy outgoing-interface settings are unsupported; configure and verify the system VPN kill switch");
         let download_dir = root_dir.join("rqbit-downloads");
-        let (backend, restored) = LibrqbitBackend::new(download_dir.clone()).await?;
+        let (backend, restored) = if dht {
+            LibrqbitBackend::new_for_playback(download_dir.clone(), true).await?
+        } else {
+            LibrqbitBackend::new(download_dir.clone()).await?
+        };
         Ok(Self::new_with_backend_and_storage(
             backend,
             restored,
@@ -1780,6 +1801,15 @@ impl BackendEngineFS<LibtorrentBackend> {
         )));
 
         Ok(efs)
+    }
+
+    /// Same as `new_disk_backed`: the legacy backend applies DHT settings itself.
+    pub async fn new_playback(
+        root_dir: std::path::PathBuf,
+        config: crate::backend::BackendConfig,
+        tracker_storage: Option<Arc<dyn crate::trackers::TrackerStorage>>,
+    ) -> Result<Self> {
+        Self::new_disk_backed(root_dir, config, tracker_storage).await
     }
 
     pub async fn new_disk_backed(

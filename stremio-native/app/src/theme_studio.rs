@@ -131,7 +131,13 @@ mod tests {
             Color::from_rgb_u8(0xff, 0xff, 0xff),
         );
         assert_eq!(theme.text_primary, "#FFFFFFFF");
-        assert_eq!(theme.text_secondary, "#FFFFFFB3");
-        assert_eq!(theme.text_muted, "#FFFFFF80");
+        // Slint may round or truncate the scaled alpha: 0.7 * 255 is 178.5.
+        let tint = |value: &str, alpha: f32| {
+            let encoded = value.strip_prefix("#FFFFFF").expect("tint keeps the text colour");
+            let actual = u8::from_str_radix(encoded, 16).expect("hex alpha");
+            (f32::from(actual) - alpha * 255.0).abs() <= 1.0
+        };
+        assert!(tint(&theme.text_secondary, 0.7), "{}", theme.text_secondary);
+        assert!(tint(&theme.text_muted, 0.5), "{}", theme.text_muted);
     }
 }

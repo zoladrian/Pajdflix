@@ -108,17 +108,43 @@ pub fn download_only_session_options() -> librqbit::SessionOptions {
     }
 }
 
+/// The application's long-lived playback session may also find peers through
+/// the DHT, because trackers of older releases are often dead. Upload stays
+/// disabled and there is still no incoming peer listener; the routing table is
+/// not saved to disk. Short-lived preview sessions and all tests keep the DHT
+/// off: each would bootstrap its own routing table, flooding the network (or
+/// leaving the test sandbox) for no benefit within a few seconds.
+pub fn playback_session_options(dht: bool) -> librqbit::SessionOptions {
+    librqbit::SessionOptions {
+        disable_dht: !dht,
+        ..download_only_session_options()
+    }
+}
+
 impl LibrqbitBackend {
+    /// Download-only session without the DHT (tests, tools, previews).
     pub async fn new(download_dir: PathBuf) -> Result<(Self, HashMap<String, LibrqbitHandle>)> {
+        Self::with_options(download_dir, download_only_session_options()).await
+    }
+
+    /// The application's playback session; `dht` comes from `bt_enable_dht`.
+    pub async fn new_for_playback(download_dir: PathBuf, dht: bool) -> Result<(Self, HashMap<String, LibrqbitHandle>)> {
+        let created = Self::with_options(download_dir, playback_session_options(dht)).await?;
+        crate::backend::set_dht_enabled(dht);
+        Ok(created)
+    }
+
+    async fn with_options(download_dir: PathBuf, options: librqbit::SessionOptions) -> Result<(Self, HashMap<String, LibrqbitHandle>)> {
         tokio::fs::create_dir_all(&download_dir).await?;
         debug!(path = ?download_dir, "Storing downloads");
 
-        let session = Session::new_with_opts(download_dir.clone(), download_only_session_options()).await?;
+        let disable_dht = options.disable_dht;
+        let session = Session::new_with_opts(download_dir.clone(), options).await?;
         tracing::info!(
             disable_upload = true,
             enable_upnp = false,
             listen_incoming = false,
-            disable_dht = true,
+            disable_dht,
             "librqbit download-only session started; uploading disabled"
         );
         let weak = Arc::downgrade(&session);
@@ -703,11 +729,18 @@ impl TorrentHandle for LibrqbitHandle {
     }
 
     async fn resume_torrent(&self) -> Result<()> {
+        let lock_started = std::time::Instant::now();
         let _guard = self.lifecycle.lock().await;
+        let lock_ms = lock_started.elapsed().as_millis() as u64;
         // Calling unpause during initialization starts another checksum task in rqbit.
         // Wait for the original task, then resume only an actually paused torrent.
+        let init_started = std::time::Instant::now();
         tokio::time::timeout(Duration::from_secs(120), self.handle.wait_until_initialized())
             .await.context("torrent initialization timed out")??;
+        let init_ms = init_started.elapsed().as_millis() as u64;
+        if lock_ms + init_ms >= 1_000 {
+            tracing::info!(info_hash = %self.info_hash, lock_ms, init_ms, "torrent_resume_waited");
+        }
         let paused = self.handle.with_state(|state| matches!(state, librqbit::ManagedTorrentState::Paused(_)));
         if paused && !self.handle.stats().finished {
             let session = self.session.upgrade().context("torrent session has stopped")?;
@@ -775,7 +808,7 @@ impl TorrentHandle for LibrqbitHandle {
             files,
             sources: vec![],
             opts: StatsOptions {
-                dht: false,
+                dht: crate::backend::dht_enabled(),
                 tracker: true,
                 path: "".to_string(),
                 growler: Growler {
@@ -962,9 +995,15 @@ impl TorrentHandle for LibrqbitHandle {
         let root = self.download_dir.parent().context("missing torrent cache root")?;
         check_selected_space(root, &self.download_dir, &files, std::iter::once(index))?;
         let session = self.session.upgrade().context("session stopped")?;
+        let started = std::time::Instant::now();
         self.handle.wait_until_initialized().await?;
         let selected = selected.into_iter().chain(std::iter::once(index)).collect();
-        session.update_only_files(&self.handle, &selected).await
+        let result = session.update_only_files(&self.handle, &selected).await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if elapsed_ms >= 1_000 {
+            tracing::info!(info_hash = %self.info_hash, file_idx = index, elapsed_ms, "torrent_file_selection_waited");
+        }
+        result
     }
 
     async fn prepare_file_for_streaming(&self, file_idx: usize) -> Result<()> {

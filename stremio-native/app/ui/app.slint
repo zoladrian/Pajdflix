@@ -710,6 +710,7 @@ export component MainWindow inherits Window {
     in-out property <int> player-active-secondary-subtitle-idx: -1;
     in-out property <int> player-active-audio-idx: 0;
     in-out property <float> player-subtitle-delay-seconds: 0.0;
+    in-out property <string> player-subtitle-speed-label: "Auto";
     in-out property <float> player-subtitle-size-percent: 100.0;
     in-out property <float> player-subtitle-offset-percent: 100.0;
     in-out property <float> player-secondary-subtitle-size-percent: 85.0;
@@ -1140,6 +1141,7 @@ export component MainWindow inherits Window {
     callback player-change-audio(int);
     callback player-skip-segment();
     callback player-change-subtitle-delay(float);
+    callback player-cycle-subtitle-speed();
     callback player-change-subtitle-size(float);
     callback player-change-subtitle-offset(float);
     callback player-change-secondary-subtitle-size(float);
@@ -2685,6 +2687,7 @@ export component MainWindow inherits Window {
             active-secondary-subtitle-idx: player-active-secondary-subtitle-idx;
             active-audio-idx: player-active-audio-idx;
             subtitle-delay-seconds: player-subtitle-delay-seconds;
+            subtitle-speed-label: player-subtitle-speed-label;
             subtitle-size-percent: player-subtitle-size-percent;
             subtitle-offset-percent: player-subtitle-offset-percent;
             secondary-subtitle-size-percent: player-secondary-subtitle-size-percent;
@@ -2809,6 +2812,7 @@ export component MainWindow inherits Window {
             change-secondary-subtitle(idx) => { player-change-secondary-subtitle(idx); }
             change-audio(idx) => { player-change-audio(idx); }
             change-subtitle-delay(value) => { player-change-subtitle-delay(value); }
+            cycle-subtitle-speed() => { player-cycle-subtitle-speed(); }
             change-subtitle-size(value) => { player-change-subtitle-size(value); }
             change-subtitle-offset(value) => { player-change-subtitle-offset(value); }
             change-secondary-subtitle-size(value) => { player-change-secondary-subtitle-size(value); }

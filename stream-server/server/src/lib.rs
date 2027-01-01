@@ -454,7 +454,7 @@ async fn run_inner(
         },
     };
 
-    let (download_engine, download_engine_disk_backed) = match EngineFS::new_disk_backed(
+    let (download_engine, download_engine_disk_backed) = match EngineFS::new_playback(
         cache_dir.clone(),
         backend_config.clone(),
         Some(tracker_storage.clone()),

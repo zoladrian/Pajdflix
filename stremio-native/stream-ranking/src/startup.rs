@@ -117,9 +117,29 @@ pub const PREVIEW_PROGRESS_WINDOW_MS: u64 = 1_500;
 /// Napisy/Lektor gate after first frame: keep picture running, finish polish in background.
 pub const POLISH_PATH_WAIT_MS: u64 = 3_000;
 pub const PAYLOAD_PROGRESS_BYTES: u64 = 64 * 1024;
+/// Torrent transfer rate at which recent growth of the selected file counts as
+/// startup progress even before the player reads it (about 2 Mbit/s).
+pub const FAST_FILE_PROGRESS_BPS: f64 = 256.0 * 1024.0;
 pub const FIRST_FRAME_AFTER_PAYLOAD_MS: u64 = 8_000;
 pub const PREVIEW_RETRY_AFTER_MS: u64 = 30_000;
 pub const BUFFER_PROGRESS_MS: u64 = 500;
+/// Shared fast startup: a torrent that has not delivered its file list
+/// (metadata) after this much active time is replaced. In the logged history
+/// 98% of metadata lookups that ever succeeded did so within 8 s.
+pub const FAST_NO_METADATA_MS: u64 = 10_000;
+/// Hashing data already on disk (`initialization_checked_bytes`) is local work,
+/// not a slow swarm. Up to this much of it per attempt is not counted against
+/// the startup limit. Hashing a 2 GB file takes seconds on an SSD and about
+/// 20 s on a hard disk. On 2027-01-01 a torrent reported "initializing" for
+/// 70 s without hashing anything and froze the clock for the full 60 s it
+/// used to get, until the player itself gave up.
+pub const LOCAL_VERIFY_GRACE_MS: u64 = 20_000;
+/// A preview that found metadata stays a useful ordering hint this long, after
+/// its 20 s freshness for promotion guarantees has passed.
+pub const PREVIEW_METADATA_HINT_MS: u64 = 300_000;
+/// How long a source that never delivered metadata, while other sources did,
+/// is ranked behind the rest for the same title and settings.
+pub const NO_METADATA_COOLDOWN_MINUTES: u64 = 360;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TransferEvidence {
@@ -127,6 +147,9 @@ pub enum TransferEvidence {
     Unknown,
     Empty,
     Payload,
+    /// The torrent never delivered its file list during the attempt, while
+    /// other sources in the same session did (so the network was working).
+    NoMetadata,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -134,6 +157,61 @@ pub struct AttemptAssessment {
     pub category: &'static str,
     pub penalty: u8,
     pub cooldown_ms: u64,
+}
+
+/// Sources replaced early because their file list did not arrive get one more,
+/// full-length try once every other candidate has been attempted: dropped to
+/// the end of the queue, never removed.
+#[derive(Debug, Default)]
+pub struct EarlyCuts {
+    pending: Vec<String>,
+    requeued: std::collections::HashSet<String>,
+}
+
+impl EarlyCuts {
+    /// A source already given its second, full try is not cut early again.
+    pub fn allows_cut(&self, key: &str) -> bool {
+        !self.requeued.contains(key)
+    }
+
+    pub fn record(&mut self, key: String) {
+        if self.allows_cut(&key) && !self.pending.contains(&key) {
+            self.pending.push(key);
+        }
+    }
+
+    /// Called when no untried candidate is left; returns the keys to try again.
+    pub fn requeue(&mut self) -> Vec<String> {
+        let keys = std::mem::take(&mut self.pending);
+        self.requeued.extend(keys.iter().cloned());
+        keys
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Ordering hint from a recent source preview: sources whose file list was
+/// found go first, unprobed ones next, and probed ones without it last. A
+/// short probe is not proof that a source is dead, so it is only moved back.
+pub fn preview_hint_tier(found_metadata: Option<bool>) -> u8 {
+    match found_metadata {
+        Some(true) => 0,
+        None => 1,
+        Some(false) => 2,
+    }
+}
+
+/// Stable-sorts only the items selected by `member`, keeping every other item
+/// (other quality, cooling bucket or the chosen first source) in its place.
+pub fn reorder_members<T: Clone>(items: &mut [T], member: impl Fn(&T) -> bool, key: impl Fn(&T) -> u8) {
+    let slots: Vec<usize> = (0..items.len()).filter(|&index| member(&items[index])).collect();
+    let mut chosen: Vec<T> = slots.iter().map(|&index| items[index].clone()).collect();
+    chosen.sort_by_key(|item| key(item));
+    for (slot, item) in slots.into_iter().zip(chosen) {
+        items[slot] = item;
+    }
 }
 
 pub fn assess_attempt(reason: &str, evidence: TransferEvidence) -> AttemptAssessment {
@@ -150,6 +228,7 @@ pub fn assess_attempt(reason: &str, evidence: TransferEvidence) -> AttemptAssess
             TransferEvidence::Payload => ("payload_observed", 1, 5),
             TransferEvidence::Empty => ("no_video_data", 2, 30),
             TransferEvidence::Unknown => ("unmeasured", 0, 0),
+            TransferEvidence::NoMetadata => ("no_metadata", 2, NO_METADATA_COOLDOWN_MINUTES),
         },
         _ => ("source_error", 2, 30),
     };
@@ -441,6 +520,63 @@ mod tests {
         for reason in ["user_skip", "user_rejected_source", "storage_full", "offline"] {
             assert_eq!(assess_attempt(reason, TransferEvidence::Empty).penalty, 0, "{reason}");
         }
+    }
+
+    #[test]
+    fn a_source_without_metadata_is_ranked_behind_for_hours() {
+        for reason in ["video_start_timeout", "torrent_engine_timeout", "no_download_progress"] {
+            let dead = assess_attempt(reason, TransferEvidence::NoMetadata);
+            assert_eq!(dead.category, "no_metadata", "{reason}");
+            assert_eq!(dead.penalty, 2, "{reason}");
+            assert_eq!(dead.cooldown_ms, NO_METADATA_COOLDOWN_MINUTES * 60_000, "{reason}");
+            assert!(dead.cooldown_ms > assess_attempt(reason, TransferEvidence::Empty).cooldown_ms);
+        }
+        // User actions and environment problems never count against a source.
+        for reason in ["user_skip", "user_rejected_source", "storage_full", "offline", "closed"] {
+            assert_eq!(assess_attempt(reason, TransferEvidence::NoMetadata).cooldown_ms, 0, "{reason}");
+        }
+    }
+
+    #[test]
+    fn preview_hints_reorder_only_peer_sources() {
+        // a = head (chosen), b/d/e = peers, c = other bucket.
+        let mut ids = vec!["a", "b", "c", "d", "e"];
+        let found = |id: &&str| match *id { "b" => Some(false), "e" => Some(true), _ => None };
+        reorder_members(&mut ids, |id| matches!(*id, "b" | "d" | "e"), |id| preview_hint_tier(found(id)));
+        assert_eq!(ids, ["a", "e", "c", "d", "b"]);
+        // Equal tiers keep their ranked order.
+        let mut same = vec![1, 2, 3, 4];
+        reorder_members(&mut same, |_| true, |_| 1);
+        assert_eq!(same, [1, 2, 3, 4]);
+        let mut empty: Vec<u8> = Vec::new();
+        reorder_members(&mut empty, |_| true, |_| 0);
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn early_cut_sources_return_once_at_the_end() {
+        let mut cuts = EarlyCuts::default();
+        assert!(cuts.allows_cut("a"));
+        cuts.record("a".into());
+        cuts.record("b".into());
+        cuts.record("a".into());
+        assert_eq!(cuts.requeue(), ["a", "b"]);
+        // Second try runs the full time and is not requeued again.
+        assert!(!cuts.allows_cut("a"));
+        cuts.record("a".into());
+        assert!(cuts.requeue().is_empty());
+        // A new playback starts fresh.
+        cuts.clear();
+        assert!(cuts.allows_cut("a"));
+    }
+
+    #[test]
+    fn no_metadata_limit_matches_logged_metadata_latency() {
+        // 98% of successful lookups finished within 8 s; keep a margin above that,
+        // and stay well below the 35 s 1080p attempt limit it replaces.
+        assert!(FAST_NO_METADATA_MS >= 8_000);
+        assert!(FAST_NO_METADATA_MS < fast_startup("1080p").no_progress_ms);
+        assert!(PREVIEW_METADATA_HINT_MS > PREVIEW_MAX_AGE_MS);
     }
 
     #[test]

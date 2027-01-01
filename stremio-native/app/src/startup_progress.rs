@@ -1,5 +1,5 @@
 use serde::Serialize;
-use stream_ranking::startup::{BUFFER_PROGRESS_MS, PAYLOAD_PROGRESS_BYTES};
+use stream_ranking::startup::{BUFFER_PROGRESS_MS, FAST_FILE_PROGRESS_BPS, PAYLOAD_PROGRESS_BYTES};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct SourceProgressSample {
@@ -38,6 +38,7 @@ pub struct SourceProgress {
     payload_baseline: Option<(usize, u64)>,
     last_payload_progress_ms: Option<u64>,
     last_buffer_progress_ms: Option<u64>,
+    last_fast_transfer_ms: Option<u64>,
     buffered_ms: u64,
     engine_missing_since_ms: Option<u64>,
     engine_missing_ms: u64,
@@ -61,6 +62,7 @@ impl SourceProgress {
             payload_baseline: None,
             last_payload_progress_ms: None,
             last_buffer_progress_ms: None,
+            last_fast_transfer_ms: None,
             buffered_ms: 0,
             engine_missing_since_ms: None,
             engine_missing_ms,
@@ -166,6 +168,18 @@ impl SourceProgress {
             .is_some_and(|last| active_ms.saturating_sub(last) < self.stalled_ms)
     }
 
+    /// A torrent that recently moved fast and whose selected file still grows.
+    /// Swarm rates swing from sample to sample; one slower second must not
+    /// take the with-progress limit away from a source that is ramping up.
+    pub fn has_recent_fast_file_progress(&mut self, active_ms: u64, download_bps: Option<f64>) -> bool {
+        if download_bps.is_some_and(|bps| bps >= FAST_FILE_PROGRESS_BPS) {
+            self.last_fast_transfer_ms = Some(active_ms);
+        }
+        self.last_fast_transfer_ms
+            .is_some_and(|last| active_ms.saturating_sub(last) < self.stalled_ms)
+            && self.has_recent_payload_progress(active_ms)
+    }
+
     pub fn has_recent_buffer_progress(&self, active_ms: u64) -> bool {
         self.last_buffer_progress_ms
             .is_some_and(|last| active_ms.saturating_sub(last) < self.stalled_ms)
@@ -243,6 +257,25 @@ mod tests {
         progress.observe(39_000, None, 550);
         assert!(progress.has_recent_payload_progress(39_000));
         assert!(!progress.has_recent_payload_progress(49_000));
+    }
+
+    #[test]
+    fn one_slower_sample_keeps_a_ramping_source_on_the_progress_limit() {
+        // Fight Club, 2027-01-01: 29.6 MB in 10 s, then one sample at 189 KB/s.
+        let mut progress = SourceProgress::new(13_000, 18_000);
+        let mut torrent = SourceProgressSample { metadata_ready: true, ..sample() };
+        progress.observe(24_000, Some(&torrent), 0);
+        torrent.selected_downloaded_bytes = Some(29_601_792);
+        progress.observe(35_000, Some(&torrent), 0);
+        assert!(progress.has_recent_fast_file_progress(36_000, Some(344.0 * 1024.0)));
+        assert!(progress.has_recent_fast_file_progress(37_000, Some(189.0 * 1024.0)));
+        // A source that never moved fast does not qualify.
+        let mut slow = SourceProgress::new(13_000, 18_000);
+        slow.observe(24_000, Some(&SourceProgressSample { metadata_ready: true, ..sample() }), 0);
+        slow.observe(35_000, Some(&torrent), 0);
+        assert!(!slow.has_recent_fast_file_progress(37_000, Some(189.0 * 1024.0)));
+        // Nor does one whose file stopped growing.
+        assert!(!progress.has_recent_fast_file_progress(60_000, Some(300.0 * 1024.0)));
     }
 
     #[test]

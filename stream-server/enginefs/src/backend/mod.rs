@@ -9,6 +9,19 @@ use priorities::PlaybackIntent;
 /// librqbit path stays byte-identical until the user enables it in settings.
 static PLAYBACK_ASSIST_ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the application's playback torrent session was started with the
+/// DHT (`bt_enable_dht`, read when the engine starts). Short-lived preview
+/// sessions and tests never use it.
+static DHT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn dht_enabled() -> bool {
+    DHT_ENABLED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_dht_enabled(enabled: bool) {
+    DHT_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
 pub fn set_playback_assist_enabled(enabled: bool) {
     PLAYBACK_ASSIST_ENABLED.store(enabled, Ordering::Relaxed);
 }

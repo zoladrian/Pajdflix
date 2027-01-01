@@ -397,6 +397,45 @@ fn subtitle_origin(source_url: Option<&str>) -> Option<String> {
         .cloned()
 }
 
+/// Subtitle menu choice for mpv `sub-speed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum SubtitleSpeedMode {
+    /// Follow `subtitle_sync`: only a subtitle that overruns the video is sped up.
+    #[default]
+    Auto,
+    /// Fixed speed chosen in the subtitle menu.
+    Manual(f64),
+}
+
+impl SubtitleSpeedMode {
+    /// Next entry when the menu button is pressed.
+    fn next(self) -> Self {
+        use crate::subtitle_sync::{NTSC_ON_PAL, PAL_ON_NTSC};
+        match self {
+            Self::Auto => Self::Manual(1.0),
+            Self::Manual(speed) if (speed - 1.0).abs() < 1e-4 => Self::Manual(NTSC_ON_PAL),
+            Self::Manual(speed) if (speed - NTSC_ON_PAL).abs() < 1e-4 => Self::Manual(PAL_ON_NTSC),
+            Self::Manual(_) => Self::Auto,
+        }
+    }
+
+    /// Text on the subtitle menu button.
+    fn label(self, fit: crate::subtitle_sync::Fit) -> String {
+        use crate::subtitle_sync::Fit;
+        match (self, fit) {
+            (Self::Auto, Fit::Speed(speed)) => {
+                format!("Auto: {}", crate::subtitle_sync::speed_description(speed))
+            }
+            (Self::Auto, _) => "Auto".to_owned(),
+            (Self::Manual(speed), _) => {
+                let description = crate::subtitle_sync::speed_description(speed);
+                let mut chars = description.chars();
+                chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct SessionState {
     startup_trace: Option<crate::startup_diagnostics::StartupTrace>,
@@ -432,6 +471,17 @@ struct SessionState {
     last_children_audio_choice: Option<Option<String>>,
     original_audio_language: Option<String>,
     last_auto_subtitle_choice: Option<(Option<String>, Option<String>)>,
+    /// mpv `sub-speed` sent for this load; `None` = not sent yet (always send once).
+    subtitle_speed_applied: Option<f64>,
+    /// Subtitle menu choice; `Auto` follows `subtitle_sync`.
+    subtitle_speed_mode: SubtitleSpeedMode,
+    /// Track whose automatic speed correction was already announced.
+    subtitle_speed_announced: Option<String>,
+    /// Last text pushed to the subtitle menu's speed button.
+    subtitle_speed_label: Option<String>,
+    /// Cue timings of external subtitles already handed to mpv (language, timing),
+    /// so the same subtitle from two add-ons is listed once.
+    added_subtitle_timings: Vec<(String, crate::subtitle_sync::Timing)>,
     last_time: u64,
     last_time_dispatch: Option<Instant>,
     last_paused: Option<bool>,
@@ -590,6 +640,11 @@ impl SessionState {
         };
         self.media_loaded = false;
         self.last_auto_subtitle_choice = None;
+        self.subtitle_speed_applied = None;
+        self.subtitle_speed_mode = SubtitleSpeedMode::Auto;
+        self.subtitle_speed_announced = None;
+        self.subtitle_speed_label = None;
+        self.added_subtitle_timings.clear();
         subtitle_origins()
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -754,6 +809,9 @@ fn send_external_subtitles(
             if let Err(error) = &result {
                 tracing::warn!(%error, language = ?subtitle.language, origin = %subtitle.origin, "external subtitle download failed");
             }
+            // Read cue times outside the session lock (one small local file, cached).
+            let timing = result.as_ref().ok()
+                .and_then(|local| crate::subtitle_sync::timing_for_url(&local.url));
             let mut current = lock_session(&session);
             if current.subtitle_load_key() != load_key || !current.media_loaded { return; }
             let search = &mut current.polish_subtitle_search;
@@ -767,7 +825,17 @@ fn send_external_subtitles(
                         search.intact_found = true;
                         search.fallback = None;
                     }
-                    add_external_subtitle(&controller, &ui, subtitle, source, select && !current.manual_subtitle_selection);
+                    let duplicate = timing.is_some_and(|timing| current.added_subtitle_timings.iter()
+                        .any(|(language, added)| *language == key && added.same_cues(&timing)));
+                    if duplicate {
+                        tracing::info!(language = %key, origin = %subtitle.origin,
+                            "subtitle_sync_duplicate_skipped: the same cues are already in the menu");
+                    } else {
+                        if let Some(timing) = timing {
+                            current.added_subtitle_timings.push((key.clone(), timing));
+                        }
+                        add_external_subtitle(&controller, &ui, subtitle, source, select && !current.manual_subtitle_selection);
+                    }
                 } else if key == "pol" && !search.intact_found && search.fallback.as_ref()
                     .is_none_or(|(_, previous)| source.replacements < previous.replacements)
                 {
@@ -2511,7 +2579,9 @@ impl NativePlaybackBridge {
                 session.tidb_fetched_id = None;
                 session.tidb_segments.clear();
                 let clicked_at = crate::playback::PlaybackSelections::global().and_then(|s| s.take_startup_clicked_at());
-                if session.failover_in_flight && !testing {
+                // A source that fails before it loads (e.g. an addon's link to a web page)
+                // still hands over to the next one: keep that session's trace, or start it here.
+                if session.failover_in_flight && !testing && session.startup_trace.is_some() {
                     session.failover_in_flight = false;
                 } else {
                     if let Some(trace) = session.startup_trace.take() {
@@ -2877,11 +2947,30 @@ impl NativePlaybackBridge {
             let core = core.clone();
             let session = self.session.clone();
             move |index| {
-                lock_session(&session).manual_subtitle_selection = true;
-                let track = usize::try_from(index)
-                    .ok()
-                    .and_then(|index| read_state(&state).subtitle_tracks.get(index).cloned());
+                let (track, duration, previous) = {
+                    let snapshot = read_state(&state);
+                    let track = usize::try_from(index)
+                        .ok()
+                        .and_then(|index| snapshot.subtitle_tracks.get(index).cloned());
+                    (track, snapshot.duration, snapshot.active_subtitle_track.clone())
+                };
                 let track_id = track.as_ref().map(|track| track.id.clone());
+                {
+                    let mut current = lock_session(&session);
+                    current.manual_subtitle_selection = true;
+                    // A speed chosen by hand belongs to the subtitle it fixed;
+                    // another subtitle starts again from the automatic choice.
+                    if track_id != previous {
+                        current.subtitle_speed_mode = SubtitleSpeedMode::Auto;
+                    }
+                }
+                tracing::info!(
+                    track = ?track_id,
+                    language = ?track.as_ref().and_then(|track| track.language.clone()),
+                    origin = ?track.as_ref().and_then(|track| subtitle_origin(track.source_url.as_deref())),
+                    fit = track.as_ref().map_or("none", |track| subtitle_fit(track, duration).log_name()),
+                    "subtitle_track_changed_by_user"
+                );
                 log_command(controller.send(PlaybackCommand::SetSubtitleTrack(track_id)));
                 update_stream_state(&core, |stream_state| {
                     stream_state.subtitle_track = track.map(|track| SubtitleTrack {
@@ -2949,10 +3038,26 @@ impl NativePlaybackBridge {
             let core = core.clone();
             move |seconds| {
                 let milliseconds = (f64::from(seconds) * 1_000.0).round() as i64;
+                tracing::info!(milliseconds, "subtitle_delay_changed_by_user");
                 log_command(controller.send(PlaybackCommand::SetSubtitleDelay(milliseconds)));
                 update_stream_state(&core, |stream_state| {
                     stream_state.subtitle_delay = Some(milliseconds);
                 });
+            }
+        });
+
+        ui.on_player_cycle_subtitle_speed({
+            let controller = self.controller.clone();
+            let state = self.state.clone();
+            let session = self.session.clone();
+            let weak = ui.as_weak();
+            move || {
+                {
+                    let mut current = lock_session(&session);
+                    current.subtitle_speed_mode = current.subtitle_speed_mode.next();
+                }
+                let snapshot = read_state(&state).clone();
+                apply_subtitle_speed(&snapshot, &session, &controller, &weak);
             }
         });
 
@@ -4654,6 +4759,9 @@ fn handle_event(
                 return;
             }
             apply_automatic_subtitles(&state, session, core, controller);
+            if let Some(controller) = controller.get() {
+                apply_subtitle_speed(&state, session, controller, ui);
+            }
             {
                 let mut current = lock_session(session);
                 let user_paused = current.startup_user_paused;
@@ -5692,12 +5800,16 @@ fn apply_automatic_subtitles(
     let eligible = || state.subtitle_tracks.iter().enumerate().filter(|(_, track)| {
         (!napisy || track.external) && track.title.as_deref() != Some(SUBDL_MANUAL_LABEL)
     });
+    // Encoding damage first, then whether the cue times fit this file: a track
+    // that ends inside the video beats one that needs a speed fix, which beats
+    // one that overruns it (made for another cut or frame rate).
     let polish_quality = |track: &playback_mpv::SubtitleTrack| {
-        match track.title.as_deref() {
+        let encoding = match track.title.as_deref() {
             Some(DAMAGED_SUBTITLE_LABEL) => 0,
             Some(REPAIRED_SUBTITLE_LABEL) => 1,
             _ => 2,
-        }
+        };
+        (encoding, subtitle_fit(track, state.duration).rank())
     };
     let is_polish = |track: &playback_mpv::SubtitleTrack| {
         crate::subtitle_policy::language_key(track.language.as_deref().unwrap_or("")) == "pol"
@@ -5739,6 +5851,106 @@ fn apply_automatic_subtitles(
         session.last_auto_subtitle_choice = Some(change);
     }
     tracing::info!(preferred_language = preferred, track = ?choice, "applying automatic subtitle preference");
+}
+
+/// How an mpv subtitle track's cue times relate to the playing file.
+fn subtitle_fit(track: &playback_mpv::SubtitleTrack, duration: f64) -> crate::subtitle_sync::Fit {
+    use crate::subtitle_sync::Fit;
+    if !track.external {
+        return Fit::Unknown;
+    }
+    track
+        .source_url
+        .as_deref()
+        .and_then(crate::subtitle_sync::timing_for_url)
+        .map_or(Fit::Unknown, |timing| crate::subtitle_sync::fit(&timing, duration))
+}
+
+/// Sets mpv `sub-speed` for the active subtitle: the menu choice, or the
+/// frame-rate correction `subtitle_sync` finds for a track that overruns the
+/// video. Runs on every state event; sends only when the speed changes.
+fn apply_subtitle_speed(
+    state: &PlaybackState,
+    session: &Mutex<SessionState>,
+    controller: &PlaybackController,
+    ui: &slint::Weak<MainWindow>,
+) {
+    use crate::subtitle_sync::Fit;
+    if !state.loaded || state.duration <= 0.0 {
+        return;
+    }
+    let active = state
+        .active_subtitle_track
+        .as_ref()
+        .and_then(|id| state.subtitle_tracks.iter().find(|track| &track.id == id));
+    let fit = active.map_or(Fit::Unknown, |track| subtitle_fit(track, state.duration));
+    let (speed, mode, announce, label) = {
+        let mut session = lock_session(session);
+        if !session.media_loaded {
+            return;
+        }
+        let mode = session.subtitle_speed_mode;
+        let speed = match mode {
+            SubtitleSpeedMode::Manual(speed) => speed,
+            SubtitleSpeedMode::Auto => fit.speed(),
+        };
+        let label = mode.label(fit);
+        let label_changed = session.subtitle_speed_label.as_deref() != Some(label.as_str());
+        if label_changed {
+            session.subtitle_speed_label = Some(label.clone());
+        }
+        let speed_changed = session
+            .subtitle_speed_applied
+            .is_none_or(|applied| (applied - speed).abs() > 1e-6);
+        if speed_changed {
+            if let Err(error) = controller.send(PlaybackCommand::SetSubtitleSpeed(speed)) {
+                tracing::warn!(%error, "could not apply subtitle speed");
+                return;
+            }
+            session.subtitle_speed_applied = Some(speed);
+        }
+        let announce = speed_changed
+            && mode == SubtitleSpeedMode::Auto
+            && matches!(fit, Fit::Speed(_))
+            && session.subtitle_speed_announced.as_ref() != state.active_subtitle_track.as_ref();
+        if announce {
+            session.subtitle_speed_announced = state.active_subtitle_track.clone();
+        }
+        if !speed_changed && !label_changed {
+            return;
+        }
+        (speed, mode, announce, label_changed.then_some(label))
+    };
+    let timing = active
+        .and_then(|track| track.source_url.as_deref())
+        .and_then(crate::subtitle_sync::timing_for_url);
+    tracing::info!(
+        track = ?state.active_subtitle_track,
+        fit = fit.log_name(),
+        mode = ?mode,
+        speed,
+        duration_seconds = state.duration,
+        cue_first_seconds = timing.map(|t| t.first),
+        cue_end_seconds = timing.map(|t| t.end),
+        cues = timing.map(|t| t.cues),
+        "subtitle_sync_speed_applied"
+    );
+    let weak = ui.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if let Some(label) = label {
+            ui.set_player_subtitle_speed_label(label.into());
+        }
+        if announce {
+            ui.set_player_status_message(
+                format!(
+                    "Napisy były do innej wersji filmu: dopasowano {}. Zmienisz to w menu napisów.",
+                    crate::subtitle_sync::speed_description(speed)
+                )
+                .into(),
+            );
+        }
+    });
 }
 
 fn restore_stream_state(
@@ -6027,7 +6239,10 @@ fn apply_state_to_ui(
 
     let subtitle_tracks_changed =
         previous.is_none_or(|previous| previous.subtitle_tracks != state.subtitle_tracks);
-    if subtitle_tracks_changed {
+    // Menu notes ("pasuje do filmu", …) depend on the duration as well.
+    let subtitle_fit_changed = previous
+        .is_none_or(|previous| (previous.duration - state.duration).abs() > 0.5);
+    if subtitle_tracks_changed || subtitle_fit_changed {
         let subtitle_labels = state
             .subtitle_tracks
             .iter()
@@ -6053,8 +6268,12 @@ fn apply_state_to_ui(
                 if !track.external {
                     return "Embedded".to_owned();
                 }
-                subtitle_origin(track.source_url.as_deref())
-                    .unwrap_or_else(|| "External".to_owned())
+                let origin = subtitle_origin(track.source_url.as_deref())
+                    .unwrap_or_else(|| "External".to_owned());
+                match subtitle_fit(track, state.duration).menu_note() {
+                    Some(note) => format!("{origin} · {note}"),
+                    None => origin,
+                }
             })
             .map(SharedString::from)
             .collect::<Vec<_>>();
@@ -7349,18 +7568,48 @@ fn arm_stall_failover_watch(
                     };
                     let stalled_range_confirmation = (episode.is_none() || verified_file.is_some())
                         && stream_ranking::startup::stalled_range_allows_handoff(range_flags, buffered_ms);
+                    // A swarm can take ~30 s to ramp up before the player reads anything.
+                    // A fast, growing selected file earns the with-progress limit too;
+                    // a trickle does not.
+                    let fast_file_progress = !paused && progress.has_recent_fast_file_progress(
+                        trace.attempt_active_ms, live_sample.map(|s| s.download_bps));
                     trace.recent_payload_progress = !paused && (range_flags & 1 != 0
-                        || progress.has_recent_buffer_progress(trace.attempt_active_ms));
+                        || progress.has_recent_buffer_progress(trace.attempt_active_ms)
+                        || fast_file_progress);
                     trace.stalled_playback_range = !paused && range_flags & 2 != 0 && buffered_ms < 2_000;
                     let confirm_alternative = source_handoff_enabled()
                         && (stalled_range_confirmation || (!trace.has_seen_video_data() && buffered_ms == 0));
                     trace.verified_alternative = trace.allows_auto_failover() && verified_alternative && !confirm_alternative;
+                    if hash.is_some() {
+                        trace.observe_metadata(sample.is_some_and(|s| s.metadata_ready));
+                        trace.observe_local_verification(!paused
+                            && sample.is_some_and(|s| s.initialization_checked_bytes.is_some()));
+                    }
                     let mut reason = trace.tick(!paused && !timeout_reported, trace.first_frame);
                     // A stuck attempt can be replaced without a comparative ETA
                     // only while little of the selected file has been acquired.
                     let negligible_progress = sample.and_then(|s| {
                         Some((s.selected_downloaded_bytes?, s.selected_length_bytes?))
                     }).is_none_or(|(bytes, length)| bytes < 8 * 1024 * 1024 && bytes < length.div_ceil(4));
+                    // Shared fast startup used to give a torrent without a file
+                    // list its full 35 s. When another source already proved the
+                    // network works, it now moves to the end of the queue after
+                    // 10 s; on that second try it keeps the full time.
+                    if shared_fast && hash.is_some() && !paused && trace.allows_auto_failover()
+                        && trace.no_metadata_expired()
+                        && selections.is_some_and(|s| s.allows_early_cut(&selection_id))
+                    {
+                        if reason.is_none() {
+                            trace.event("no_metadata_early_cut", serde_json::json!({
+                                "limit_ms": stream_ranking::startup::FAST_NO_METADATA_MS,
+                                "local_verify_ms": trace.local_verify_ms()
+                            }));
+                            if let Some(selections) = selections {
+                                selections.defer_after_early_cut(&selection_id);
+                            }
+                        }
+                        reason.get_or_insert("torrent_engine_timeout");
+                    }
                     if !shared_fast && !paused && !trace.first_frame && trace.allows_auto_failover() {
                         let missing_engine = matches!(probe, TorrentStartupProbe::EngineMissing)
                             && !progress_state.has_useful_data();
@@ -7578,11 +7827,12 @@ fn arm_stall_failover_watch(
                 startup_stall_ms: None,
             };
             let publish = |outcome: stream_server::source_preview::Outcome, supplemental| {
-                let current = lock_session(&preview_session);
+                let mut current = lock_session(&preview_session);
                 if current.playback_generation != generation || current.failover_in_flight { return false; }
-                let Some(trace) = current.startup_trace.as_ref().filter(|trace| !trace.first_frame) else {
+                let Some(trace) = current.startup_trace.as_mut().filter(|trace| !trace.first_frame) else {
                     return false;
                 };
+                trace.observe_preview_metadata(outcome.ready);
                 trace.event("source_previews", serde_json::json!({
                     "count": 1,
                     "ready": usize::from(outcome.ready),

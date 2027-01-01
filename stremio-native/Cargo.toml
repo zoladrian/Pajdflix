@@ -10,7 +10,7 @@ members = [
     "server-connector",
     "stream-ranking",
 ]
-exclude = ["vendor/i-slint-renderer-skia", "vendor/i-slint-core"]
+exclude = ["vendor/i-slint-renderer-skia", "vendor/i-slint-core", "vendor/librqbit-dht", "vendor/librqbit"]
 
 [workspace.package]
 authors = ["perpetus <perpetus.github@gmail.com>"]
@@ -83,6 +83,10 @@ i-slint-renderer-skia = { path = "vendor/i-slint-renderer-skia" }
 # only Slint's incremental physics animations survive virtualized scrolling.
 # See vendor/i-slint-core/PATCHES.md.
 i-slint-core = { path = "vendor/i-slint-core" }
+# Keep the DHT alive on Windows UDP connection resets. See vendor/librqbit-dht/PATCHES.md.
+librqbit-dht = { path = "vendor/librqbit-dht" }
+# Let a faster peer take over the piece a video reader waits on. See vendor/librqbit/PATCHES.md.
+librqbit = { path = "vendor/librqbit" }
 
 [profile.release]
 opt-level = 3

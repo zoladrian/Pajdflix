@@ -227,7 +227,11 @@ component SubtitleStepper inherits Rectangle {
     in property <float> minimum: -1000.0;
     in property <float> maximum: 1000.0;
     in property <bool> disabled: false;
+    /// When above zero, extra « » buttons move the value by this much.
+    in property <float> coarse-step: 0.0;
     callback changed(float);
+
+    property <length> button-size: coarse-step > 0.0 ? 36px : 48px;
 
     height: 84px;
     background: transparent;
@@ -259,10 +263,24 @@ component SubtitleStepper inherits Rectangle {
                 padding-left: 0px;
                 padding-right: 0px;
 
-                ButtonSurface {
-                    width: 48px;
+                if root.coarse-step > 0.0 : ButtonSurface {
+                    width: root.button-size;
                     height: 48px;
-                    border-radius: 24px;
+                    border-radius: 18px;
+                    enabled: !root.disabled;
+                    accessible-name: @tr("Decrease") + " " + root.label + " " + root.coarse-step + root.unit;
+                    background: self.has-hover ? Theme.overlay-pressed : Theme.overlay-hover;
+                    Text { text: "«"; color: Theme.text-primary; font-size: 18px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    clicked => {
+                        root.value = max(root.minimum, root.value - root.coarse-step);
+                        root.changed(root.value);
+                    }
+                }
+
+                ButtonSurface {
+                    width: root.button-size;
+                    height: 48px;
+                    border-radius: root.button-size / 2;
                     enabled: !root.disabled;
                     accessible-name: @tr("Decrease") + " " + root.label;
                     background: self.has-hover ? Theme.overlay-pressed : Theme.overlay-hover;
@@ -284,9 +302,9 @@ component SubtitleStepper inherits Rectangle {
                 }
 
                 ButtonSurface {
-                    width: 48px;
+                    width: root.button-size;
                     height: 48px;
-                    border-radius: 24px;
+                    border-radius: root.button-size / 2;
                     enabled: !root.disabled;
                     accessible-name: @tr("Increase") + " " + root.label;
                     background: self.has-hover ? Theme.overlay-pressed : Theme.overlay-hover;
@@ -296,7 +314,68 @@ component SubtitleStepper inherits Rectangle {
                         root.changed(root.value);
                     }
                 }
+
+                if root.coarse-step > 0.0 : ButtonSurface {
+                    width: root.button-size;
+                    height: 48px;
+                    border-radius: 18px;
+                    enabled: !root.disabled;
+                    accessible-name: @tr("Increase") + " " + root.label + " " + root.coarse-step + root.unit;
+                    background: self.has-hover ? Theme.overlay-pressed : Theme.overlay-hover;
+                    Text { text: "»"; color: Theme.text-primary; font-size: 18px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    clicked => {
+                        root.value = min(root.maximum, root.value + root.coarse-step);
+                        root.changed(root.value);
+                    }
+                }
             }
+        }
+    }
+}
+
+/// Subtitle menu row with one button that cycles through preset values.
+component SubtitleCycle inherits Rectangle {
+    in property <string> label;
+    in property <string> value-text;
+    in property <bool> disabled: false;
+    callback clicked();
+
+    height: 84px;
+    background: transparent;
+    opacity: disabled ? 0.42 : 1.0;
+
+    VerticalLayout {
+        padding-left: 20px;
+        padding-right: 20px;
+        padding-bottom: 12px;
+        spacing: 6px;
+
+        Text {
+            height: 20px;
+            text: root.label;
+            color: Theme.text-muted;
+            font-size: 14px;
+            font-weight: 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        ButtonSurface {
+            height: 48px;
+            border-radius: 24px;
+            enabled: !root.disabled;
+            accessible-name: root.label + ": " + root.value-text;
+            background: self.has-hover ? Theme.overlay-pressed : Theme.overlay;
+            Text {
+                text: root.value-text;
+                color: Theme.text-primary;
+                font-size: 15px;
+                font-weight: 600;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            clicked => { root.clicked(); }
         }
     }
 }
@@ -370,6 +449,7 @@ export component PlayerPage inherits Rectangle {
     in-out property <int> active-secondary-subtitle-idx: -1;
     in-out property <int> active-audio-idx: 0;
     in-out property <float> subtitle-delay-seconds: 0.0;
+    in property <string> subtitle-speed-label: "Auto";
     in-out property <float> subtitle-size-percent: 100.0;
     in-out property <float> subtitle-offset-percent: 100.0;
     in-out property <float> secondary-subtitle-size-percent: 85.0;
@@ -489,6 +569,7 @@ export component PlayerPage inherits Rectangle {
     callback change-secondary-subtitle(int);
     callback change-audio(int);
     callback change-subtitle-delay(float);
+    callback cycle-subtitle-speed();
     callback change-subtitle-size(float);
     callback change-subtitle-offset(float);
     callback change-secondary-subtitle-size(float);
@@ -2673,13 +2754,20 @@ export component PlayerPage inherits Rectangle {
                             unit: "s";
                             value: subtitle-delay-seconds;
                             step: 0.25;
-                            minimum: -10.0;
-                            maximum: 10.0;
+                            coarse-step: 5.0;
+                            minimum: -120.0;
+                            maximum: 120.0;
                             disabled: active-subtitle-idx < 0;
                             changed(value) => {
                                 subtitle-delay-seconds = value;
                                 change-subtitle-delay(value);
                             }
+                        }
+                        SubtitleCycle {
+                            label: @tr("Subtitle speed");
+                            value-text: subtitle-speed-label;
+                            disabled: active-subtitle-idx < 0;
+                            clicked => { cycle-subtitle-speed(); }
                         }
                         SubtitleStepper {
                             label: @tr("SIZE" => "Size");

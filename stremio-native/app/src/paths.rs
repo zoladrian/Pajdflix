@@ -133,6 +133,16 @@ pub(crate) fn try_get() -> Option<&'static AppPaths> {
 }
 
 pub(crate) fn get() -> &'static AppPaths {
+    // Unit tests run without `main`; give them a private, per-process profile
+    // instead of the user's real data directory.
+    #[cfg(test)]
+    APP_PATHS.get_or_init(|| {
+        let root = std::env::temp_dir()
+            .join(format!("stremio-native-tests-{}", std::process::id()));
+        let paths = AppPaths::from_root(root);
+        let _ = paths.create_directories();
+        paths
+    });
     APP_PATHS
         .get()
         .expect("application paths must be initialized before subsystem startup")

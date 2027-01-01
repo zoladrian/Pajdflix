@@ -411,6 +411,8 @@ pub enum PlaybackCommand {
         select: bool,
     },
     SetSubtitleDelay(i64),
+    /// mpv `sub-speed`: multiplies subtitle timestamps (frame-rate correction).
+    SetSubtitleSpeed(f64),
     SetSubtitleScale(f64),
     SetSubtitlePosition(f64),
     SetSecondarySubtitleScale(f64),
@@ -1374,6 +1376,9 @@ fn handle_command(
                 // loadfile keeps prior sub-delay/audio-delay; zero them so a
                 // previous manual sync offset cannot shift the next rip's cues.
                 .and_then(|()| client.set_double("sub-delay", 0.0))
+                // sub-speed is a global option too: a frame-rate correction for
+                // one rip's subtitles must not carry over to the next file.
+                .and_then(|()| client.set_double("sub-speed", 1.0))
                 .and_then(|()| client.set_double("audio-delay", 0.0))
                 // Drop the previous file's aid before replace so a missing PL
                 // track id cannot leave the new rip silent until track-list arrives.
@@ -1475,6 +1480,9 @@ fn handle_command(
         }
         PlaybackCommand::SetSubtitleDelay(milliseconds) => {
             client.set_double("sub-delay", milliseconds as f64 / 1_000.0)
+        }
+        PlaybackCommand::SetSubtitleSpeed(speed) => {
+            client.set_double("sub-speed", speed.clamp(0.5, 2.0))
         }
         PlaybackCommand::SetSubtitleScale(scale) => {
             client.set_double("sub-scale", scale.clamp(0.25, 4.0))

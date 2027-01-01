@@ -133,6 +133,7 @@ pub struct PlaybackSelections {
     cartoon: AtomicBool,
     picker_provider: RwLock<String>,
     attempted: RwLock<HashSet<String>>,
+    early_cuts: RwLock<stream_ranking::startup::EarlyCuts>,
     addon_configuration: RwLock<String>,
     clicked_at: RwLock<Option<std::time::Instant>>,
     source_preference: RwLock<SourcePreference>,
@@ -186,7 +187,7 @@ impl PlaybackSelections {
             .clear();
         self.source_generation.fetch_add(1, Ordering::AcqRel);
         *self.picker_request.write().unwrap_or_else(|e| e.into_inner()) = (None, None);
-        self.attempted.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.clear_attempts();
         *self.clicked_at.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
@@ -269,7 +270,7 @@ impl PlaybackSelections {
             }
         };
         if source_changed {
-            self.attempted.write().unwrap_or_else(|e| e.into_inner()).clear();
+            self.clear_attempts();
             *self.clicked_at.write().unwrap_or_else(|e| e.into_inner()) = None;
             {
                 let mut request = self.picker_request.write().unwrap_or_else(|e| e.into_inner());
@@ -360,6 +361,13 @@ impl PlaybackSelections {
                     .video_size
                     .or_else(|| stream_ranking::parse_size_bytes_from_text(&description))
                     .or_else(|| stream_ranking::parse_size_bytes_from_text(&name));
+                // Addons also list links to web pages (e.g. a search prompt when nothing
+                // was found). The player cannot open them, so only a click may choose one.
+                let opens_outside = matches!(
+                    stream.source,
+                    stremio_core::types::resource::StreamSource::External { .. }
+                        | stremio_core::types::resource::StreamSource::PlayerFrame { .. }
+                );
                 let autoplay_exclusion = stream_ranking::movie_autoplay_exclusion(
                     match &stream.source {
                         stremio_core::types::resource::StreamSource::YouTube { .. } => true,
@@ -408,6 +416,7 @@ impl PlaybackSelections {
                         _ => Some("unresolved_episode_file"),
                     }
                 });
+                let autoplay_exclusion = if opens_outside { Some("Link do strony zewnętrznej; tylko wybór ręczny") } else { autoplay_exclusion };
                 if source_changed && let Some(reason) = autoplay_exclusion {
                     tracing::info!(selection_id = %id, addon_host = resource.request.base.host_str().unwrap_or_default(),
                         reason, "movie_autoplay_source_excluded");
@@ -514,7 +523,7 @@ impl PlaybackSelections {
                     size_bytes,
                     seeders,
                     debrid,
-                    http: !matches!(
+                    http: !opens_outside && !matches!(
                         stream.source,
                         stremio_core::types::resource::StreamSource::Torrent { .. }
                     ),
@@ -839,7 +848,7 @@ impl PlaybackSelections {
         if result.is_some() {
             self.set_picker_request(&picker.version, quality);
             *self.picker_provider.write().unwrap_or_else(|e| e.into_inner()) = provider.to_owned();
-            self.attempted.write().unwrap_or_else(|e| e.into_inner()).clear();
+            self.clear_attempts();
         }
         result
     }
@@ -975,8 +984,42 @@ impl PlaybackSelections {
     }
 
     pub fn next_failover_decision(&self, current_transfer: Option<Transfer>) -> Option<(String, bool)> {
+        if let Some((ids, promoted_by_preview)) = self.ranked_failover_ids(current_transfer)
+            && let Some(first) = ids.into_iter().next()
+        {
+            return Some((first, promoted_by_preview));
+        }
+        // Everything else was tried: give the sources cut early for a missing
+        // file list their second, full-length attempt.
+        let keys = self.early_cuts.write().unwrap_or_else(|e| e.into_inner()).requeue();
+        if keys.is_empty() {
+            return None;
+        }
+        {
+            let mut attempted = self.attempted.write().unwrap_or_else(|e| e.into_inner());
+            for key in &keys {
+                attempted.remove(key);
+            }
+        }
+        tracing::info!(count = keys.len(), "retrying sources replaced early for missing metadata");
         let (ids, promoted_by_preview) = self.ranked_failover_ids(current_transfer)?;
         Some((ids.into_iter().next()?, promoted_by_preview))
+    }
+
+    /// Whether the startup watch may replace this source after the short
+    /// no-metadata limit (false on its second, requeued try).
+    pub(crate) fn allows_early_cut(&self, id: &str) -> bool {
+        self.early_cuts.read().unwrap_or_else(|e| e.into_inner()).allows_cut(&self.attempt_identity(id))
+    }
+
+    pub(crate) fn defer_after_early_cut(&self, id: &str) {
+        let key = self.attempt_identity(id);
+        self.early_cuts.write().unwrap_or_else(|e| e.into_inner()).record(key);
+    }
+
+    fn clear_attempts(&self) {
+        self.attempted.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.early_cuts.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     fn ranked_failover_ids(&self, current_transfer: Option<Transfer>) -> Option<(Vec<String>, bool)> {
@@ -1074,6 +1117,7 @@ impl PlaybackSelections {
         let first = *candidates.first()?;
         let mut promote = None;
         let mut promoted_by_preview = false;
+        let mut hinted_peers: Vec<(String, Option<bool>)> = Vec::new();
         let uncached_torrent = |view: &StreamSelectionView|
             view.torrent && view.debrid != Some(DebridAvailability::Cached);
         if preference == SourcePreference::Automatic && (automatic_quality || range.is_some()) && current_transfer.is_none()
@@ -1088,6 +1132,17 @@ impl PlaybackSelections {
             let preview = {
                 let results = self.preview_results.read().unwrap_or_else(|e| e.into_inner());
                 let now = std::time::Instant::now();
+                // Older previews no longer guarantee a quick start, but within a
+                // few minutes they still tell live sources from ones without a
+                // file list. Each failover takes long enough that the 20 s window
+                // alone left this information unused.
+                let hint_ms = stream_ranking::startup::PREVIEW_METADATA_HINT_MS;
+                hinted_peers = peers.iter().map(|view| {
+                    let found = results.values().filter(|result| result.id == view.id && !result.episode_rejected)
+                        .filter(|result| now.saturating_duration_since(result.checked_at).as_millis() < u128::from(hint_ms))
+                        .map(|result| result.ready).reduce(|left, right| left || right);
+                    (view.id.clone(), found)
+                }).collect();
                 let matching = |view: &StreamSelectionView, payload| {
                     results.values().any(|result| result.id == view.id &&
                         if payload { result.has_fresh_payload(now, stream_ranking::startup::PREVIEW_MAX_AGE_MS) }
@@ -1107,6 +1162,10 @@ impl PlaybackSelections {
             } else if let Some((verified, _)) = preview {
                 promoted_by_preview = verified.id != first.id;
                 promote = Some(verified.id.clone());
+            } else if let Some((live, _)) = hinted_peers.iter().find(|(_, found)| *found == Some(true)) {
+                // Not counted as a preview promotion: the result is past its
+                // freshness window, so no immediate start is promised.
+                promote = Some(live.clone());
             } else if !ranks.contains_key(&first.id) && let Some(index) = torrent_selection::cold_fallback_index(&current_view.provider, peers.iter().map(|view| {
                 let seeders = stream_ranking::parse_seeders_from_text(&view.description)
                     .or_else(|| stream_ranking::parse_seeders_from_text(&view.name));
@@ -1120,6 +1179,14 @@ impl PlaybackSelections {
             let id = ids.remove(index);
             ids.insert(0, id);
         }
+        // The first source stays as chosen; among the remaining same-bucket
+        // peers, recently probed live ones move up and empty probes move back.
+        if ids.len() > 1 {
+            let hint = |id: &String| hinted_peers.iter().find(|(peer, _)| peer == id).map(|(_, found)| *found);
+            stream_ranking::startup::reorder_members(&mut ids[1..],
+                |id| hint(id).is_some(),
+                |id| stream_ranking::startup::preview_hint_tier(hint(id).flatten()));
+        }
         Some((ids, promoted_by_preview))
     }
 
@@ -1128,11 +1195,18 @@ impl PlaybackSelections {
     }
 
     pub(crate) fn reset_startup_attempts(&self) {
-        self.attempted.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.clear_attempts();
         self.reset_source_previews();
     }
 
     pub fn record_source_preview(&self, outcome: stream_server::source_preview::Outcome) {
+        if outcome.ready {
+            // Callers may hold the session lock: the store is updated off-thread.
+            let hash = outcome.hash.clone();
+            core_env::spawn_on_runtime(async move {
+                let _ = tokio::task::spawn_blocking(move || crate::preferred_source::torrent_has_metadata(&hash)).await;
+            });
+        }
         self.preview_results.write().unwrap_or_else(|e| e.into_inner())
             .insert(outcome.hash.clone(), outcome);
     }
@@ -1707,6 +1781,50 @@ mod tests {
             "changing source after a timeout must keep the playing episode"
         );
         assert_eq!(next, safe_fallback);
+    }
+
+    #[test]
+    fn an_addon_link_to_a_web_page_is_never_played_automatically() {
+        const MOVIE: &str = "tt0137523";
+        let source = |stream: serde_json::Value| -> ResourceLoadable<Vec<Stream>> {
+            ResourceLoadable {
+                request: ResourceRequest::new(
+                    url::Url::parse("https://addon.example.test/manifest.json").unwrap(),
+                    ResourcePath::without_extra("stream", "movie", MOVIE),
+                ),
+                content: Some(Loadable::Ready(vec![
+                    serde_json::from_value(stream).expect("valid addon stream fixture"),
+                ])),
+            }
+        };
+        let details = MetaDetails {
+            selected: Some(Selected {
+                meta_path: ResourcePath::without_extra("meta", "movie", MOVIE),
+                stream_path: Some(ResourcePath::without_extra("stream", "movie", MOVIE)),
+                guess_stream: true,
+            }),
+            streams: vec![source(serde_json::json!({
+                "name": "Nothing here? Hunt it down",
+                "externalUrl": "https://search.example.test/",
+            }))],
+            ..Default::default()
+        };
+        let selections = PlaybackSelections::default();
+        let views = selections.rebuild(&details, &[]);
+        assert!(views.iter().all(|view| view.autoplay_exclusion.is_some()));
+        assert!(selections.best_stream_id(AUTO, "All").is_none());
+
+        let mut details = details;
+        details.streams.push(source(serde_json::json!({
+            "name": "1080p WEB-DL",
+            "url": "https://media.example.test/fight.club.1999.1080p.mkv",
+        })));
+        selections.rebuild(&details, &[]);
+        let pick = selections.best_stream_id(AUTO, "All").expect("the video is playable");
+        assert!(matches!(
+            selections.resolve(&pick).unwrap().0.stream.source,
+            stremio_core::types::resource::StreamSource::Url { .. }
+        ));
     }
 
     #[test]

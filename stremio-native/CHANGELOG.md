@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.3.1 (2027-01-01): szybszy wybór żywego źródła
+
+- Torrent bez listy plików (metadanych) jest zastępowany po 10 s zamiast 35 s, także w szybkim starcie, ale tylko gdy inne źródło w tej sesji pokazało, że sieć działa. Trafia na koniec kolejki i dostaje drugą, pełną próbę, gdy reszta zawiedzie.
+- Takie źródło jest przez 6 godzin ustawiane za innymi dla całego tytułu (każdego odcinka i każdego dodatku z tym samym hashem). Gdy później zagra, kara znika.
+- Wyniki sond źródeł układają kolejkę przez 5 minut, a nie tylko 20 s: źródła z metadanymi idą wyżej, puste sondy niżej.
+- Ustawienie „Szukaj źródeł przez DHT” (Ustawienia → Streaming) wreszcie działa: po ponownym uruchomieniu główna sesja torrentów szuka osób z plikiem także przez DHT, nie tylko przez trackery (pomaga przy starszych wydaniach z martwymi trackerami). Wcześniej przełącznik był ignorowany. Wysyłanie dalej jest wyłączone, nie przyjmujemy połączeń po dane, tablica DHT nie jest zapisywana na dysk. Krótkie sondy źródeł i testy zostają bez DHT.
+- Ręcznie wybrane tempo napisów wraca na „Auto” po wybraniu innych napisów.
+- Kara za brak metadanych znika, gdy sonda później znajdzie listę plików tego torrenta. Nie dotyczy źródeł HTTP/debrid.
+- Źródła bez numeru pliku (np. część wyników Torrentio) są teraz zapamiętywane po udanym odtworzeniu i karane po porażce. Wcześniej nie miały identyfikatora.
+- DHT nie wyłącza się już po kilku sekundach na Windows. Biblioteka librqbit-dht traktowała błędy pojedynczych pakietów UDP (10054 „połączenie zamknięte przez zdalnego hosta”, 10040 „datagram większy niż bufor”) jako koniec gniazda. Łatka: `vendor/librqbit-dht/PATCHES.md`.
+- Linki dodatków do stron (np. „Nothing here? Hunt it down”) nie są już wybierane automatycznie jako film i nie dostają premii „startuje od razu”. Można je dalej otworzyć ręcznie.
+- Gdy pierwsze źródło padło jeszcze przed załadowaniem, kolejne startowało bez nadzoru: bez limitu czasu, bez zmiany źródła i bez wpisów w `playback.jsonl`. Teraz nadzór startu powstaje przy następnym źródle.
+- Torrent, którego właściwy plik szybko rośnie (od 256 KB/s), dostaje limit 60 s zamiast 35 s, nawet zanim odtwarzacz zacznie czytać. Wcześniej źródło z 46 osobami i 2,5 MB/s było odcinane dokładnie w chwili, gdy się rozpędziło. Jedna wolniejsza próbka nie odbiera już tego limitu: szybki transfer liczy się przez 18 s, o ile plik dalej rośnie.
+- Początek filmu nie czeka już na jednego wolnego peera. librqbit dawał pierwszy kawałek pliku pierwszej osobie, która zaczęła wysyłać, i odbierał go dopiero po ~10× średnim czasie kawałka. Szybsi peerzy ściągali w tym czasie resztę okna (Fight Club: 29,6 MB), a odtwarzacz nie dostawał żadnego bajtu. Teraz szybszy peer przejmuje kawałek, na który czeka odtwarzacz, po 2× swoim średnim czasie (min. 4 s). Łatka: `vendor/librqbit/PATCHES.md`.
+- Torrent nie stoi już minutami w „przygotowaniu”. Na Windows pobierane pliki są teraz plikami rzadkimi (sparse). Wcześniej zapis kawałka przy końcu filmu (indeks MP4/MKV, miejsce wznowienia) kazał systemowi zapisać zera w całym pliku przed nim: do 255 s blokady, w tym czasie odtwarzacz nie dostawał danych, choć były już na dysku.
+- Sprawdzanie danych już zapisanych na dysku wstrzymuje zegar próby najwyżej na 20 s (było 60 s).
+
+## 1.3.1: dopasowanie napisów do pliku
+
+- Program czyta czasy pobranych napisów i porównuje je z długością filmu. Ścieżka, której dialogi kończą się po końcu filmu, a pasują po przeliczeniu 23,976 → 25 kl./s (albo 24 → 25), dostaje w mpv poprawione tempo (`sub-speed`). Napisów, które już pasują, program nie rusza.
+- Automatyczny wybór polskich napisów woli ścieżkę pasującą do pliku. W menu przy każdej ścieżce jest dopisek: „pasuje do filmu”, „dopasowane tempo” albo „nie pasuje do filmu”.
+- Te same napisy z dwóch dodatków pojawiają się w menu raz.
+- Menu napisów: przesunięcie ±120 s (było ±10 s), przyciski « » o 5 s, przycisk „Tempo napisów” (Auto / normalne / 23,976 → 25 / 25 → 23,976). Skróty Shift+G i Shift+H przesuwają o 5 s.
+- Tempo napisów wraca do normalnego przy każdym nowym pliku.
+- Log zapisuje ręczne zmiany przesunięcia i ścieżki oraz każdą korektę tempa (`subtitle_sync_speed_applied`).
+
 ## 1.0.1
 
 - Strona główna ma przełącznik Filmy / Seriale: każda zakładka pokazuje tylko swój katalog.

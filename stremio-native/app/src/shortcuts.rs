@@ -33,6 +33,8 @@ pub enum HotkeyAction {
     SubtitleSizeUp,
     SubtitleDelayDown,
     SubtitleDelayUp,
+    SubtitleDelayDownLarge,
+    SubtitleDelayUpLarge,
     SpeedDown,
     SpeedUp,
     ToggleSubtitles,
@@ -168,6 +170,8 @@ impl HotkeyConfig {
             player(HotkeyAction::SubtitleSizeUp, KeyChord::new("=")),
             player(HotkeyAction::SubtitleDelayDown, KeyChord::new("g")),
             player(HotkeyAction::SubtitleDelayUp, KeyChord::new("h")),
+            player(HotkeyAction::SubtitleDelayDownLarge, KeyChord::shift("g")),
+            player(HotkeyAction::SubtitleDelayUpLarge, KeyChord::shift("h")),
             player(HotkeyAction::SpeedDown, KeyChord::new("[")),
             player(HotkeyAction::SpeedUp, KeyChord::new("]")),
             player(HotkeyAction::ToggleSubtitles, KeyChord::new("c")),
@@ -433,6 +437,8 @@ fn repeats_while_held(action: HotkeyAction) -> bool {
             | HotkeyAction::SubtitleSizeUp
             | HotkeyAction::SubtitleDelayDown
             | HotkeyAction::SubtitleDelayUp
+            | HotkeyAction::SubtitleDelayDownLarge
+            | HotkeyAction::SubtitleDelayUpLarge
             | HotkeyAction::SpeedDown
             | HotkeyAction::SpeedUp
     )
@@ -501,16 +507,10 @@ fn invoke_action(ui: &MainWindow, action: HotkeyAction, last_subtitle_index: &mu
         HotkeyAction::ToggleMute => ui.invoke_player_toggle_mute(),
         HotkeyAction::SubtitleSizeDown => adjust_subtitle_size(ui, -1),
         HotkeyAction::SubtitleSizeUp => adjust_subtitle_size(ui, 1),
-        HotkeyAction::SubtitleDelayDown => {
-            let delay = ui.get_player_subtitle_delay_seconds() - 0.25;
-            ui.set_player_subtitle_delay_seconds(delay);
-            ui.invoke_player_change_subtitle_delay(delay);
-        }
-        HotkeyAction::SubtitleDelayUp => {
-            let delay = ui.get_player_subtitle_delay_seconds() + 0.25;
-            ui.set_player_subtitle_delay_seconds(delay);
-            ui.invoke_player_change_subtitle_delay(delay);
-        }
+        HotkeyAction::SubtitleDelayDown => adjust_subtitle_delay(ui, -0.25),
+        HotkeyAction::SubtitleDelayUp => adjust_subtitle_delay(ui, 0.25),
+        HotkeyAction::SubtitleDelayDownLarge => adjust_subtitle_delay(ui, -5.0),
+        HotkeyAction::SubtitleDelayUpLarge => adjust_subtitle_delay(ui, 5.0),
         HotkeyAction::SpeedDown => {
             let speed = (ui.get_player_playback_speed() - 0.25).max(0.25);
             ui.set_player_playback_speed(speed);
@@ -565,6 +565,16 @@ fn minimize_main_window(ui: &MainWindow) {
         window.set_minimized(true);
     });
     ui.window().set_minimized(true);
+}
+
+/// Same range as the subtitle menu's delay stepper.
+const SUBTITLE_DELAY_LIMIT_SECONDS: f32 = 120.0;
+
+fn adjust_subtitle_delay(ui: &MainWindow, seconds: f32) {
+    let delay = (ui.get_player_subtitle_delay_seconds() + seconds)
+        .clamp(-SUBTITLE_DELAY_LIMIT_SECONDS, SUBTITLE_DELAY_LIMIT_SECONDS);
+    ui.set_player_subtitle_delay_seconds(delay);
+    ui.invoke_player_change_subtitle_delay(delay);
 }
 
 fn adjust_subtitle_size(ui: &MainWindow, direction: i8) {
@@ -914,6 +924,8 @@ fn action_id(action: HotkeyAction) -> &'static str {
         HotkeyAction::SubtitleSizeUp => "subtitle-size-up",
         HotkeyAction::SubtitleDelayDown => "subtitle-delay-down",
         HotkeyAction::SubtitleDelayUp => "subtitle-delay-up",
+        HotkeyAction::SubtitleDelayDownLarge => "subtitle-delay-down-large",
+        HotkeyAction::SubtitleDelayUpLarge => "subtitle-delay-up-large",
         HotkeyAction::SpeedDown => "speed-down",
         HotkeyAction::SpeedUp => "speed-up",
         HotkeyAction::ToggleSubtitles => "toggle-subtitles",
@@ -953,6 +965,8 @@ fn action_label(action: HotkeyAction) -> &'static str {
         HotkeyAction::SubtitleSizeUp => "Większe napisy",
         HotkeyAction::SubtitleDelayDown => "Napisy wcześniej",
         HotkeyAction::SubtitleDelayUp => "Napisy później",
+        HotkeyAction::SubtitleDelayDownLarge => "Napisy wcześniej o 5 s",
+        HotkeyAction::SubtitleDelayUpLarge => "Napisy później o 5 s",
         HotkeyAction::SpeedDown => "Wolniej",
         HotkeyAction::SpeedUp => "Szybciej",
         HotkeyAction::ToggleSubtitles => "Włącz / wyłącz napisy",
@@ -1070,6 +1084,7 @@ mod tests {
         assert!(repeats_while_held(HotkeyAction::SeekForward));
         assert!(repeats_while_held(HotkeyAction::VolumeDown));
         assert!(repeats_while_held(HotkeyAction::SubtitleDelayUp));
+        assert!(repeats_while_held(HotkeyAction::SubtitleDelayUpLarge));
         assert!(repeats_while_held(HotkeyAction::SpeedDown));
     }
 

@@ -291,6 +291,86 @@ mod tests {
     }
 
     #[test]
+    fn a_dead_source_is_blamed_only_when_another_source_had_metadata() {
+        let mut trace = StartupTrace::new(None, StartupMode::Fast);
+        trace.begin_attempt(0.0, None, None, "1080p".into(), "Napisy".into());
+        // Not a watched torrent (HTTP, debrid): never blamed for metadata.
+        trace.observe_preview_metadata(true);
+        assert_eq!(trace.assess_attempt("video_start_timeout").category, "unmeasured");
+        // Nothing worked anywhere: offline or blocked, not this source's fault.
+        let mut offline = StartupTrace::new(None, StartupMode::Fast);
+        offline.begin_attempt(0.0, None, None, "1080p".into(), "Napisy".into());
+        offline.observe_metadata(false);
+        assert_eq!(offline.assess_attempt("video_start_timeout").category, "unmeasured");
+        trace.observe_metadata(false);
+        assert_eq!(trace.assess_attempt("video_start_timeout").category, "no_metadata");
+        assert_eq!(trace.assess_attempt("torrent_engine_timeout").category, "no_metadata");
+        // The flag survives into the next attempt; metadata of that attempt clears the blame.
+        trace.begin_attempt(0.0, None, None, "1080p".into(), "Napisy".into());
+        trace.observe_metadata(false);
+        assert_eq!(trace.assess_attempt("video_start_timeout").category, "no_metadata");
+        trace.observe_metadata(true);
+        assert_eq!(trace.assess_attempt("video_start_timeout").category, "unmeasured");
+        // User actions stay neutral.
+        trace.begin_attempt(0.0, None, None, "1080p".into(), "Napisy".into());
+        assert_eq!(trace.assess_attempt("user_skip").cooldown_ms, 0);
+    }
+
+    #[test]
+    fn a_source_without_metadata_is_replaced_after_ten_seconds_only_if_others_work() {
+        let limit = stream_ranking::startup::FAST_NO_METADATA_MS;
+        let mut trace = StartupTrace::new(None, StartupMode::Fast);
+        trace.begin_attempt(0.0, None, None, "1080p".into(), "Napisy".into());
+        trace.attempt_active_ms = limit;
+        trace.observe_metadata(false);
+        assert!(!trace.no_metadata_expired(), "no evidence the network works");
+        trace.observe_preview_metadata(true);
+        trace.attempt_active_ms = limit - 1;
+        assert!(!trace.no_metadata_expired());
+        trace.attempt_active_ms = limit;
+        assert!(trace.no_metadata_expired());
+        // A live source keeps its full time.
+        trace.observe_metadata(true);
+        assert!(!trace.no_metadata_expired());
+        // Hashing local data does not advance the clock towards the limit.
+        trace.begin_attempt(0.0, None, None, "1080p".into(), "Napisy".into());
+        trace.observe_local_verification(true);
+        for _ in 0..10 {
+            trace.last_watch_tick = Instant::now() - Duration::from_secs(2);
+            trace.tick(true, false);
+        }
+        assert!(!trace.no_metadata_expired());
+    }
+
+    #[test]
+    fn hashing_local_data_does_not_use_up_the_startup_limit() {
+        let mut trace = StartupTrace::new(None, StartupMode::Fast);
+        trace.begin_attempt(0.0, None, None, "1080p".into(), "Napisy".into());
+        trace.observe_local_verification(true);
+        for _ in 0..8 {
+            trace.last_watch_tick = Instant::now() - Duration::from_secs(2);
+            assert_eq!(trace.tick(true, false), None);
+        }
+        assert_eq!(trace.attempt_active_ms, 0);
+        assert!(trace.local_verify_ms() >= 15_000);
+        // Once the grace is used up, the clock runs again.
+        while trace.local_verify_ms() < stream_ranking::startup::LOCAL_VERIFY_GRACE_MS {
+            trace.last_watch_tick = Instant::now() - Duration::from_secs(2);
+            trace.tick(true, false);
+        }
+        trace.observe_local_verification(true);
+        trace.last_watch_tick = Instant::now() - Duration::from_secs(2);
+        trace.tick(true, false);
+        assert!(trace.attempt_active_ms > 0);
+        // A new attempt gets its own grace.
+        trace.begin_attempt(0.0, None, None, "1080p".into(), "Napisy".into());
+        trace.observe_local_verification(true);
+        trace.last_watch_tick = Instant::now() - Duration::from_secs(2);
+        trace.tick(true, false);
+        assert_eq!(trace.attempt_active_ms, 0);
+    }
+
+    #[test]
     fn legacy_test_settings_supply_a_source_limit() {
         let mut options = StartupTestSettings {
             run_label: "short-probe".into(), autoplay_movie: None, autoplay_episode: None, discovery_timeout_ms: None, session_ms: Some(8_000), attempt_ms: None,
@@ -349,6 +429,12 @@ struct StartupTestSettings {
 }
 
 impl StartupTestSettings {
+    // Unit tests must never read the environment of the developer's shell.
+    #[cfg(test)]
+    fn load() -> Option<Self> {
+        None
+    }
+
     #[cfg(not(test))]
     fn load() -> Option<Self> {
         use std::io::Read;
@@ -388,7 +474,6 @@ impl StartupTestSettings {
     }
 }
 
-#[cfg(not(test))]
 pub fn autoplay_probe_settings(media_id: &str, episode_id: Option<&str>) -> Option<(String, u64)> {
     let digits = media_id.strip_prefix("tt")?;
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -510,6 +595,18 @@ pub struct StartupTrace {
     observed_zero_bytes: bool,
     observed_video_bytes: bool,
     useful_payload: bool,
+    /// The current attempt is a local torrent whose metadata state is watched.
+    /// HTTP and debrid attempts never have torrent metadata and are not blamed.
+    metadata_watched: bool,
+    /// The current attempt's torrent delivered its file list (metadata).
+    metadata_seen: bool,
+    /// Some source in this session delivered metadata (a probe or an
+    /// attempt), so the network was working. Kept across attempts.
+    network_metadata_seen: bool,
+    /// Active time spent hashing data already on disk, not counted against the
+    /// startup limit (up to `LOCAL_VERIFY_GRACE_MS` per attempt).
+    local_verify_ms: u64,
+    verifying_local_data: bool,
     pub stalled_playback_range: bool,
     pub storage_failure_logged: bool,
     pub source_rejected: bool,
@@ -562,6 +659,11 @@ impl StartupTrace {
             observed_zero_bytes: false,
             observed_video_bytes: false,
             useful_payload: false,
+            metadata_watched: false,
+            metadata_seen: false,
+            network_metadata_seen: false,
+            local_verify_ms: 0,
+            verifying_local_data: false,
             stalled_playback_range: false,
             storage_failure_logged: false,
             source_rejected: false,
@@ -574,7 +676,6 @@ impl StartupTrace {
         }
     }
 
-    #[cfg(not(test))]
     pub fn apply_test_settings(&mut self) {
         if let Some(settings) = StartupTestSettings::load() {
             self.configure_test_run(settings);
@@ -668,6 +769,10 @@ impl StartupTrace {
         self.observed_zero_bytes = false;
         self.observed_video_bytes = false;
         self.useful_payload = false;
+        self.metadata_watched = false;
+        self.metadata_seen = false;
+        self.local_verify_ms = 0;
+        self.verifying_local_data = false;
         self.stalled_playback_range = false;
         self.storage_failure_logged = false;
         self.source_rejected = false;
@@ -721,6 +826,41 @@ impl StartupTrace {
         self.useful_payload |= useful;
     }
 
+    /// Records whether the current attempt's torrent has its file list yet.
+    pub fn observe_metadata(&mut self, ready: bool) {
+        self.metadata_watched = true;
+        self.metadata_seen |= ready;
+        self.network_metadata_seen |= ready;
+    }
+
+    /// A source preview in this session found metadata for some torrent.
+    pub fn observe_preview_metadata(&mut self, ready: bool) {
+        self.network_metadata_seen |= ready;
+    }
+
+    /// While the engine hashes data already on disk, active time is not
+    /// charged to the attempt, up to `LOCAL_VERIFY_GRACE_MS`.
+    pub fn observe_local_verification(&mut self, verifying: bool) {
+        self.verifying_local_data = verifying
+            && self.local_verify_ms < stream_ranking::startup::LOCAL_VERIFY_GRACE_MS;
+    }
+
+    pub fn local_verify_ms(&self) -> u64 {
+        self.local_verify_ms
+    }
+
+    /// Shared fast startup: this torrent still has no file list after
+    /// `FAST_NO_METADATA_MS` of active time, while another source in this
+    /// session proved that metadata lookups work.
+    pub fn no_metadata_expired(&self) -> bool {
+        self.network_metadata_seen
+            && self.metadata_watched
+            && !self.metadata_seen
+            && !self.first_frame
+            && !self.has_seen_video_data()
+            && self.attempt_active_ms >= stream_ranking::startup::FAST_NO_METADATA_MS
+    }
+
     pub fn has_seen_video_data(&self) -> bool {
         self.observed_video_bytes || self.first_video_data_ms.is_some() || self.useful_payload
     }
@@ -735,6 +875,11 @@ impl StartupTrace {
     pub fn assess_attempt(&self, reason: &str) -> stream_ranking::startup::AttemptAssessment {
         use stream_ranking::startup::TransferEvidence;
         let evidence = if self.first_frame || self.useful_payload || self.first_player_payload_active_ms.is_some() { TransferEvidence::Payload }
+            // No file list means no video data could exist; this is the more
+            // specific finding. Only blame the source when another one proved the
+            // network works: offline or a blocked tracker must not put every
+            // source on cooldown.
+            else if self.metadata_watched && !self.metadata_seen && self.network_metadata_seen && !self.has_seen_video_data() { TransferEvidence::NoMetadata }
             else if self.observed_zero_bytes && !self.observed_video_bytes && self.first_video_data_ms.is_none() { TransferEvidence::Empty }
             else { TransferEvidence::Unknown };
         stream_ranking::startup::assess_attempt(reason, evidence)
@@ -846,6 +991,11 @@ impl StartupTrace {
             .min(2000) as u64;
         self.last_watch_tick = now;
         if !active || self.watchable || self.subtitles_pending {
+            return None;
+        }
+        if self.verifying_local_data && !video_ready {
+            self.local_verify_ms += delta;
+            self.total_active_ms += delta;
             return None;
         }
         if video_ready {

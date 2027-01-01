@@ -80,6 +80,7 @@ mod subtitle_download;
 mod subdl;
 mod recovery_probe;
 mod subtitle_policy;
+mod subtitle_sync;
 mod process_net_monitor;
 mod torrent_traffic;
 mod vpn;

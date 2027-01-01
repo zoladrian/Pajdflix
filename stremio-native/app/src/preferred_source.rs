@@ -69,12 +69,38 @@ struct FailedAttempt {
     reason: String,
     #[serde(default = "legacy_penalty")]
     penalty: u8,
+    /// `AttemptAssessment::category`; absent in entries written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
 }
 
 fn legacy_penalty() -> u8 { 2 }
 
 fn failure_key(configuration: &str, identity: &str) -> String {
     format!("{configuration}\n{identity}")
+}
+
+/// A torrent that never delivered its file list is dead for the whole title,
+/// not just one episode: season packs are shared by every episode, and the
+/// same info hash is often listed by several add-ons. Keyed by the title (all
+/// other settings kept) and the bare info hash.
+fn title_torrent_key(configuration: &str, identity: &str) -> Option<String> {
+    let mut value = serde_json::from_str::<serde_json::Value>(configuration).ok()?;
+    let content = value.get("content")?.as_str()?;
+    let mut parts = content.splitn(3, ':');
+    let title = format!("{}:{}", parts.next()?, parts.next()?);
+    value["content"] = serde_json::Value::String(title);
+    let hash = identity
+        .split(':')
+        .find(|part| part.len() == 40 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))?;
+    Some(format!("{value}\n#torrent:{}", hash.to_ascii_lowercase()))
+}
+
+fn title_torrent_penalty(store: &Store, configuration: &str, identity: &str, timestamp: u64) -> u8 {
+    title_torrent_key(configuration, identity)
+        .and_then(|key| store.failures.get(&key))
+        .filter(|entry| entry.retry_after > timestamp)
+        .map_or(0, |entry| entry.penalty)
 }
 
 fn source_cooling(store: &Store, configuration: &str, identity: &str, timestamp: u64) -> bool {
@@ -90,7 +116,9 @@ fn source_penalty(store: &Store, configuration: &str, identity: &str, timestamp:
     let remembered = store.entries.get(configuration).is_some_and(|entry| {
             entry.source_id.as_deref() == Some(identity) && entry.retry_after > timestamp
         });
-    attempt.max(u8::from(remembered))
+    attempt
+        .max(u8::from(remembered))
+        .max(title_torrent_penalty(store, configuration, identity, timestamp))
 }
 
 fn rejection_active(store: &Store, configuration: &str, identity: &str, timestamp: u64) -> bool {
@@ -165,6 +193,15 @@ pub fn identity(selected: &Selected) -> Option<String> {
             file_idx: Some(index),
             ..
         } => Some(format!("{provider}:{}:{index}", hex::encode(info_hash))),
+        // Add-ons such as Torrentio often omit fileIdx and let the server pick
+        // the episode file by name. Without an identity such a source could
+        // neither be remembered after it played nor penalized after it failed.
+        // The configuration key already names the episode, so the hash is enough.
+        StreamSource::Torrent {
+            info_hash,
+            file_idx: None,
+            ..
+        } => Some(format!("{provider}:{}", hex::encode(info_hash))),
         StreamSource::Url { url } if url.scheme() == "https" => Some(format!(
             "{provider}:url:{}",
             blake3::hash(url.as_str().as_bytes()).to_hex()
@@ -290,6 +327,10 @@ pub fn remember_identity(configuration: &str, source_id: &str) -> bool {
     store
         .failures
         .remove(&failure_key(configuration, source_id));
+    // It played, so it is alive again for every episode of the title.
+    if let Some(key) = title_torrent_key(configuration, source_id) {
+        store.failures.remove(&key);
+    }
     // Confirmed identity supersedes any legacy release-name hint for the same content.
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(configuration)
         && let Some(content) = value.get("content").and_then(|v| v.as_str())
@@ -329,15 +370,7 @@ pub fn failure(configuration: &str, identity: &str, reason: &str, assessment: st
     if reason != USER_REJECTED && rejection_active(store, configuration, identity, timestamp) {
         return;
     }
-    store.failures.insert(
-        failure_key(configuration, identity),
-        FailedAttempt {
-            failed_at: timestamp,
-            retry_after: timestamp + assessment.cooldown_ms / 1_000,
-            reason: reason.to_owned(),
-            penalty: assessment.penalty,
-        },
-    );
+    record_failure(store, configuration, identity, reason, assessment, timestamp);
     while store.failures.len() > 500 {
         let oldest = store
             .failures
@@ -349,6 +382,52 @@ pub fn failure(configuration: &str, identity: &str, reason: &str, assessment: st
         }
     }
     save(store);
+}
+
+fn record_failure(
+    store: &mut Store,
+    configuration: &str,
+    identity: &str,
+    reason: &str,
+    assessment: stream_ranking::startup::AttemptAssessment,
+    timestamp: u64,
+) {
+    let entry = || FailedAttempt {
+        failed_at: timestamp,
+        retry_after: timestamp + assessment.cooldown_ms / 1_000,
+        reason: reason.to_owned(),
+        penalty: assessment.penalty,
+        category: Some(assessment.category.to_owned()),
+    };
+    store.failures.insert(failure_key(configuration, identity), entry());
+    if assessment.category == "no_metadata"
+        && let Some(key) = title_torrent_key(configuration, identity)
+    {
+        store.failures.insert(key, entry());
+    }
+}
+
+/// A source preview found the file list of this torrent: it is alive again,
+/// so the "no metadata" penalty is lifted for every title and episode.
+/// Other failures (no video data, user rejection) stay.
+pub fn torrent_has_metadata(info_hash: &str) {
+    let mut guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let store = load(&mut guard);
+    if lift_no_metadata(store, info_hash) {
+        save(store);
+    }
+}
+
+fn lift_no_metadata(store: &mut Store, info_hash: &str) -> bool {
+    let hash = info_hash.to_ascii_lowercase();
+    if hash.len() != 40 {
+        return false;
+    }
+    let before = store.failures.len();
+    store.failures.retain(|key, entry| {
+        !(entry.category.as_deref() == Some("no_metadata") && key.to_ascii_lowercase().contains(&hash))
+    });
+    store.failures.len() != before
 }
 
 #[cfg(test)]
@@ -382,6 +461,109 @@ mod tests {
                 .unwrap();
         assert!(store.entries["movie:tt1"].source_id.is_none());
         assert_eq!(store.entries["movie:tt1"].name, "old");
+    }
+
+    fn torrent_selection(file_idx: Option<u16>) -> Selected {
+        use stremio_core::types::{
+            addon::{ResourcePath, ResourceRequest},
+            resource::{Stream, StreamBehaviorHints},
+        };
+        let mut info_hash = [0u8; 20];
+        info_hash[0] = 0x4b;
+        info_hash[19] = 0x10;
+        Selected {
+            stream: Stream {
+                source: StreamSource::Torrent {
+                    info_hash,
+                    file_idx,
+                    announce: Vec::new(),
+                    file_must_include: Vec::new(),
+                },
+                name: None,
+                description: None,
+                thumbnail: None,
+                subtitles: Vec::new(),
+                behavior_hints: StreamBehaviorHints::default(),
+            },
+            stream_request: Some(ResourceRequest {
+                base: url::Url::parse("https://torrentio.strem.fun/manifest.json").unwrap(),
+                path: ResourcePath {
+                    resource: "stream".into(),
+                    r#type: "series".into(),
+                    id: "tt7278862:1:3".into(),
+                    extra: vec![],
+                },
+            }),
+            meta_request: None,
+            subtitles_path: None,
+        }
+    }
+
+    #[test]
+    fn torrent_without_file_index_still_has_an_identity() {
+        let hash = "4b00000000000000000000000000000000000010";
+        assert_eq!(
+            identity(&torrent_selection(Some(3))).as_deref(),
+            Some(format!("torrentio.strem.fun:{hash}:3").as_str())
+        );
+        // Regression: the KONTRAST release of "My Brilliant Friend" S01E03 played
+        // but was never remembered because its stream had no fileIdx.
+        assert_eq!(
+            identity(&torrent_selection(None)).as_deref(),
+            Some(format!("torrentio.strem.fun:{hash}").as_str())
+        );
+        assert_ne!(identity(&torrent_selection(None)), identity(&torrent_selection(Some(0))));
+    }
+
+    fn episode_configuration(episode: u8) -> String {
+        serde_json::json!({"profile":"p", "content":format!("series:tt7278862:tt7278862:1:{episode}"),
+            "version":"Napisy", "quality_policy":"auto", "provider":"", "access":"a", "children":false})
+            .to_string()
+    }
+
+    #[test]
+    fn a_torrent_without_metadata_is_ranked_behind_for_every_episode_and_provider() {
+        use stream_ranking::startup::{TransferEvidence, assess_attempt};
+        let hash = "d8e7f5406da5de210354cd4a007718c104a1189d";
+        let comet = format!("comet.feels.legal:{hash}");
+        let torrentio = format!("torrentio.strem.fun:{}:4", hash.to_ascii_uppercase());
+        let (e2, e3) = (episode_configuration(2), episode_configuration(3));
+        let mut store = Store::default();
+        let dead = assess_attempt("torrent_engine_timeout", TransferEvidence::NoMetadata);
+        record_failure(&mut store, &e2, &comet, "torrent_engine_timeout", dead, 1_000);
+        let expires = 1_000 + dead.cooldown_ms / 1_000;
+        assert_eq!(source_penalty(&store, &e2, &comet, 1_001), 2);
+        assert_eq!(source_penalty(&store, &e3, &comet, 1_001), 2, "same pack, next episode");
+        assert_eq!(source_penalty(&store, &e3, &torrentio, 1_001), 2, "same hash, other add-on");
+        assert_eq!(source_penalty(&store, &e3, &torrentio, expires), 0, "only for a few hours");
+        let other = "comet.feels.legal:07b0955da2bccffc2cd712d69f45e26f4bede9e6";
+        assert_eq!(source_penalty(&store, &e3, other, 1_001), 0);
+        let movie = serde_json::json!({"profile":"p","content":"movie:tt0137523"}).to_string();
+        assert_eq!(source_penalty(&store, &movie, &comet, 1_001), 0, "other title");
+
+        // A later preview finds its file list: the source is alive again everywhere,
+        // while an unrelated failure of another kind stays.
+        let empty = assess_attempt("video_start_timeout", TransferEvidence::Empty);
+        record_failure(&mut store, &e3, other, "video_start_timeout", empty, 1_000);
+        assert!(!lift_no_metadata(&mut store, "short"));
+        assert!(lift_no_metadata(&mut store, &hash.to_ascii_uppercase()));
+        assert_eq!(source_penalty(&store, &e2, &comet, 1_001), 0);
+        assert_eq!(source_penalty(&store, &e3, &torrentio, 1_001), 0);
+        assert_eq!(source_penalty(&store, &e3, other, 1_001), 2);
+        assert!(!lift_no_metadata(&mut store, hash), "nothing left to lift");
+    }
+
+    #[test]
+    fn an_ordinary_failure_stays_specific_to_its_episode() {
+        use stream_ranking::startup::{TransferEvidence, assess_attempt};
+        let id = "comet.feels.legal:d8e7f5406da5de210354cd4a007718c104a1189d";
+        let mut store = Store::default();
+        let empty = assess_attempt("video_start_timeout", TransferEvidence::Empty);
+        record_failure(&mut store, &episode_configuration(2), id, "video_start_timeout", empty, 1_000);
+        assert_eq!(source_penalty(&store, &episode_configuration(2), id, 1_001), 2);
+        assert_eq!(source_penalty(&store, &episode_configuration(3), id, 1_001), 0);
+        assert!(title_torrent_key("not json", id).is_none());
+        assert!(title_torrent_key(&episode_configuration(2), "provider:url:abc").is_none());
     }
 
     #[test]
